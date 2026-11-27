@@ -122,7 +122,7 @@ int pk_model_check_layer(const pk_model *m, const pk_layer *L) {
     return 0;
 }
 
-int pk_model_load(pk_model *m, const char *dir) {
+static int model_load(pk_model *m, const char *dir) {
     memset(m, 0, sizeof *m);
     char path[1024];
     if (find_file(dir, "model_weights.safetensors", path, sizeof path) && find_file(dir, ".safetensors", path, sizeof path)) {
@@ -171,7 +171,7 @@ int pk_model_load(pk_model *m, const char *dir) {
         int F1 = (m->feat_in - 1) / 2 + 1, F2 = (F1 - 1) / 2 + 1, F3 = (F2 - 1) / 2 + 1;
         if (m->pre_out.N != D || (int64_t)m->pre_out.K != C * F3) { fprintf(stderr, "parakeet-c: model rejected: pre_encode.out does not match the subsampler\n"); return -1; }
     }
-    m->L = calloc(m->n_layers, sizeof(pk_layer));
+    m->L = calloc(m->n_layers, sizeof(pk_layer)); if (!m->L) pk_oom_fail();
     for (int i = 0; i < m->n_layers; i++) {
         pk_layer *L = &m->L[i];
 #define P(s) (snprintf(nm, sizeof nm, "encoder.layers.%d.%s", i, s), nm)
@@ -265,6 +265,23 @@ int pk_model_load(pk_model *m, const char *dir) {
     }
     return 0;
 }
+/* Eagle Ear C: a model needs about 0.5 GB of private copies besides the
+ * mapped weights. If memory runs out on the way, free the partial model and
+ * return PK_ERR_NOMEM instead of exiting the process. */
+int pk_model_load(pk_model *m, const char *dir) {
+    pk_oom_scope sc; pk_oom_enter(&sc);
+    if (setjmp(sc.jb) == 0) {
+        int rc = model_load(m, dir);
+        pk_oom_leave(&sc, 0);
+        if (rc) pk_model_free(m);   /* a rejected model keeps nothing (pk_model_free is idempotent) */
+        return rc;
+    }
+    fprintf(stderr, "parakeet-c: out of memory while loading the model\n");
+    pk_model_free(m);          /* frees (and untracks) what the model already owns */
+    pk_oom_leave(&sc, 1);      /* then the temporaries of the step that failed */
+    return PK_ERR_NOMEM;
+}
+
 /* Eagle Ear C: free everything pk_model_load allocated, so a GUI can unload
  * and reload the model (or retry a failed load) without leaking ~30 MB and
  * the file mapping each time. Safe on a partly loaded model (pk_model_load
@@ -285,6 +302,7 @@ void pk_model_free(pk_model *m) {
         for (size_t k = 0; k < sizeof ls / sizeof ls[0]; k++) lin_free(ls[k]);
     }
     free(m->L); m->L = NULL;
+    pk_free(m->pe_cache); m->pe_cache = NULL; m->pe_max = 0;
     pk_spm_free(m->pieces, m->n_pieces); m->pieces = NULL; m->n_pieces = 0;
     pk_st_close(&m->st);
 }
@@ -380,6 +398,34 @@ static void att_task(void *vc, int task) {
     }
 }
 
+/* rows k = 0 .. 2M-2 hold position M-1-k; exactly NTSE's per-call formula */
+static void pos_fill(float *pe, int M, int D) {
+    int NP = 2 * M - 1;
+    for (int k = 0; k < NP; k++) {
+        double pos = (double)(M - 1 - k);
+        for (int i = 0; i < D / 2; i++) {
+            double div = exp((2.0 * i) * -(log(10000.0) / D));
+            pe[(size_t)k * D + 2 * i] = (float)sin(pos * div); pe[(size_t)k * D + 2 * i + 1] = (float)cos(pos * div);
+        }
+    }
+}
+/* Positions Te-1 .. -(Te-1) are rows pe_max-Te .. pe_max+Te-2 of the cached
+ * table. Each row depends only on its position, so a slice of a bigger table
+ * equals the table NTSE builds for Te. NULL (caller computes) if the cache
+ * cannot grow. */
+static const float *pos_table(pk_model *m, int Te) {
+    const int D = m->d_model;
+    if (Te > m->pe_max) {
+        int M = (Te + 255) & ~255;
+        if (M > 8192) return NULL;
+        float *t = pk_alloc_keep(sizeof(float) * (size_t)(2 * M - 1) * D);
+        if (!t) return NULL;
+        pos_fill(t, M, D);
+        pk_free(m->pe_cache); m->pe_cache = t; m->pe_max = M;
+    }
+    return m->pe_cache + (size_t)(m->pe_max - Te) * D;
+}
+
 int pk_encode(const pk_model *m, const float *feats, int T, float **enc_out) {
     const int C = m->sub_ch, F0 = m->feat_in;
     int T1 = (T - 1) / 2 + 1, F1 = (F0 - 1) / 2 + 1;
@@ -406,13 +452,12 @@ int pk_encode(const pk_model *m, const float *feats, int T, float **enc_out) {
     lin(x, flat, &m->pre_out, Te); pk_free(flat);
     /* relative positional encoding: positions Te-1 ... -(Te-1) */
     int NP = 2 * Te - 1;
-    float *pe = pk_alloc(sizeof(float) * (size_t)NP * D), *pp = pk_alloc(sizeof(float) * (size_t)NP * D);
-    for (int k = 0; k < NP; k++) {
-        double pos = (double)(Te - 1 - k);
-        for (int i = 0; i < D / 2; i++) {
-            double div = exp((2.0 * i) * -(log(10000.0) / D));
-            pe[(size_t)k * D + 2 * i] = (float)sin(pos * div); pe[(size_t)k * D + 2 * i + 1] = (float)cos(pos * div);
-        }
+    float *pe_own = NULL, *pp = pk_alloc(sizeof(float) * (size_t)NP * D);
+    const float *pe = pos_table((pk_model *)m, Te);   /* Eagle Ear C: cached (same values) */
+    if (!pe) {
+        pe_own = pk_alloc(sizeof(float) * (size_t)NP * D);
+        pos_fill(pe_own, Te, D);
+        pe = pe_own;
     }
     float *ln = pk_alloc(sizeof(float) * (size_t)Te * D), *hb = pk_alloc(sizeof(float) * (size_t)Te * (DF > 2 * D ? DF : 2 * D));
     float *q = pk_alloc(sizeof(float) * (size_t)Te * D), *k = pk_alloc(sizeof(float) * (size_t)Te * D), *v = pk_alloc(sizeof(float) * (size_t)Te * D);
@@ -445,7 +490,7 @@ int pk_encode(const pk_model *m, const float *feats, int T, float **enc_out) {
         rows((rows_job){ OP_LN, Te, D, 0, x, ln, NULL, L->ln_out_w, L->ln_out_b, NULL, 0 });
         float *sw = x; x = ln; ln = sw;
     }
-    pk_free(pe); pk_free(pp); pk_free(ln); pk_free(hb); pk_free(q); pk_free(k); pk_free(v); pk_free(att); pk_free(tmp); pk_free(scr);
+    pk_free(pe_own); pk_free(pp); pk_free(ln); pk_free(hb); pk_free(q); pk_free(k); pk_free(v); pk_free(att); pk_free(tmp); pk_free(scr);
     *enc_out = x;
     return Te;
 }
@@ -472,7 +517,7 @@ static void pred_step(const pk_model *m, int label, const lstm_state *in, lstm_s
 
 int pk_decode_greedy(const pk_model *m, const float *enc, int Te, int **tok_out, int **ts_out) {
     int cap = Te * 4 + 16, n = 0;
-    int *tok = malloc(sizeof(int) * cap), *ts = malloc(sizeof(int) * cap);
+    int *tok = pk_xmalloc(sizeof(int) * cap), *ts = pk_xmalloc(sizeof(int) * cap);
     const int V = m->vocab, blank = V;
     if (m->is_tdt == 2) { /* CTC */
         float *lg = pk_alloc(sizeof(float) * (size_t)Te * (V + 1));
@@ -511,7 +556,7 @@ int pk_decode_greedy(const pk_model *m, const float *enc, int Te, int **tok_out,
                 skip = m->durations[dk];
             } else skip = (k == blank) ? 1 : 0;
             if (k != blank) {
-                if (n == cap) { cap *= 2; tok = realloc(tok, sizeof(int) * cap); ts = realloc(ts, sizeof(int) * cap); }
+                if (n == cap) { cap *= 2; tok = pk_xrealloc(tok, sizeof(int) * cap); ts = pk_xrealloc(ts, sizeof(int) * cap); }
                 tok[n] = k; ts[n] = t; n++;
                 st = st2; last = k; have_g = 0;
             }
@@ -534,14 +579,14 @@ static char *transcribe_one(const pk_model *m, const float *x, int n, pk_timing 
     double t0 = pk_now();
     float *feats = NULL; int T = pk_mel_compute(&m->mel, x, n, &feats);
     double t1 = pk_now();
-    if (T < 2) { pk_free(feats); return calloc(1, 1); }
+    if (T < 2) { pk_free(feats); char *e = pk_xmalloc(1); *e = 0; return e; }
     float *enc = NULL; int Te = pk_encode(m, feats, T, &enc);
     double t2 = pk_now();
     int *tok, *ts; int nt = pk_decode_greedy(m, enc, Te, &tok, &ts);
     double t3 = pk_now();
     char *s = pk_detok(m, tok, nt);
     if (tm) { tm->mel_s += t1 - t0; tm->enc_s += t2 - t1; tm->dec_s += t3 - t2; tm->frames += Te; tm->tokens += nt; }
-    free(tok); free(ts); pk_free(feats); pk_free(enc);
+    pk_xfree(tok); pk_xfree(ts); pk_free(feats); pk_free(enc);
     return s;
 }
 
@@ -549,7 +594,7 @@ char *pk_transcribe(const pk_model *m, const float *x, int n, pk_timing *tm) {
     double t0 = pk_now();
     if (tm) { memset(tm, 0, sizeof *tm); tm->audio_s = (double)n / PK_SR; }
     const int maxlen = 30 * PK_SR, minlen = 20 * PK_SR, win = PK_SR / 20;
-    char *out = calloc(1, 1); size_t ol = 0;
+    char *out = pk_xmalloc(1); *out = 0; size_t ol = 0;
     int pos = 0;
     while (pos < n) {
         int len = n - pos;
@@ -563,8 +608,8 @@ char *pk_transcribe(const pk_model *m, const float *x, int n, pk_timing *tm) {
         }
         char *s = transcribe_one(m, x + pos, len, tm);
         size_t sl = strlen(s);
-        if (sl) { out = realloc(out, ol + sl + 2); if (ol) out[ol++] = ' '; memcpy(out + ol, s, sl + 1); ol += sl; }
-        free(s);
+        if (sl) { out = pk_xrealloc(out, ol + sl + 2); if (ol) out[ol++] = ' '; memcpy(out + ol, s, sl + 1); ol += sl; }
+        pk_xfree(s);
         pos += len;
     }
     if (tm) tm->total_s = pk_now() - t0;

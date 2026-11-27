@@ -34,24 +34,142 @@ double pk_now(void) {
 #endif
 }
 
+/* ------------------------------------------------------------------ memory
+ * Eagle Ear C: pk_alloc used to exit(3) when memory ran out, which closed a
+ * GUI or DLL host with no message. Inside a pk_oom_scope (see pk.h) a failed
+ * allocation now unwinds to the scope and frees what the scope allocated. */
+#ifdef _MSC_VER
+#define PK_TLS __declspec(thread)
+#else
+#define PK_TLS _Thread_local
+#endif
+static PK_TLS pk_oom_scope *g_scope;
+
+static void raw_free(void *p, int aligned) {
+    if (!aligned) { free(p); return; }
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    free(p);
+#endif
+}
+void pk_oom_enter(pk_oom_scope *s) { s->prev = g_scope; s->live = NULL; s->aligned = NULL; s->n = s->cap = 0; g_scope = s; }
+void pk_oom_leave(pk_oom_scope *s, int release) {
+    if (release) for (int i = s->n - 1; i >= 0; i--) raw_free(s->live[i], s->aligned[i]);
+    free(s->live); free(s->aligned); s->live = NULL; s->aligned = NULL; s->n = s->cap = 0;
+    g_scope = s->prev;
+}
+void pk_oom_fail(void) {
+    if (g_scope) longjmp(g_scope->jb, 1);
+    fprintf(stderr, "parakeet-c: out of memory\n"); exit(3);
+}
+static void track(void *p, int aligned) {
+    pk_oom_scope *s = g_scope; if (!s || !p) return;
+    if (s->n == s->cap) {
+        int nc = s->cap ? s->cap * 2 : 64;
+        void **l = realloc(s->live, sizeof(void *) * nc); if (l) s->live = l;
+        unsigned char *a = realloc(s->aligned, (size_t)nc); if (a) s->aligned = a;
+        if (!l || !a) { raw_free(p, aligned); pk_oom_fail(); }
+        s->cap = nc;
+    }
+    s->live[s->n] = p; s->aligned[s->n] = (unsigned char)aligned; s->n++;
+}
+static void untrack_addr(uintptr_t a) {
+    pk_oom_scope *s = g_scope; if (!s || !a) return;
+    for (int i = s->n - 1; i >= 0; i--) if ((uintptr_t)s->live[i] == a) { s->live[i] = s->live[s->n - 1]; s->aligned[i] = s->aligned[s->n - 1]; s->n--; return; }
+}
+static void untrack(void *p) { untrack_addr((uintptr_t)p); }
 void *pk_alloc(size_t n) {
     if (n == 0) n = 64;
+    if (n > SIZE_MAX - 63) pk_oom_fail();
     n = (n + 63) & ~(size_t)63;
 #ifdef _WIN32
     void *p = _aligned_malloc(n, 64);
 #else
     void *p = NULL; if (posix_memalign(&p, 64, n)) p = NULL;
 #endif
-    if (!p) { fprintf(stderr, "parakeet-c: out of memory (%zu bytes)\n", n); exit(3); }
+    if (!p) {
+        if (g_scope) longjmp(g_scope->jb, 1);
+        fprintf(stderr, "parakeet-c: out of memory (%zu bytes)\n", n); exit(3);
+    }
     memset(p, 0, n);
+    track(p, 1);
     return p;
 }
 void pk_free(void *p) {
+    untrack(p);
 #ifdef _WIN32
     _aligned_free(p);
 #else
     free(p);
 #endif
+}
+void *pk_xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) pk_oom_fail(); track(p, 0); return p; }
+void *pk_xrealloc(void *p, size_t n) {
+    uintptr_t old = (uintptr_t)p;
+    void *q = realloc(p, n ? n : 1);
+    if (!q) pk_oom_fail();             /* p is still valid and still tracked: the scope frees it */
+    if ((uintptr_t)q != old) { untrack_addr(old); track(q, 0); }
+    return q;
+}
+void pk_xfree(void *p) { untrack(p); free(p); }
+void *pk_alloc_keep(size_t n) {
+    if (n == 0) n = 64;
+    if (n > SIZE_MAX - 63) return NULL;
+    n = (n + 63) & ~(size_t)63;
+#ifdef _WIN32
+    void *p = _aligned_malloc(n, 64);
+#else
+    void *p = NULL; if (posix_memalign(&p, 64, n)) p = NULL;
+#endif
+    if (p) memset(p, 0, n);
+    return p;
+}
+
+/* Eagle Ear C: default thread count. The pool spin-waits, so more threads
+ * than cores the process may use only slows it down (for example when the
+ * process is pinned to two cores), and SMT siblings add little to the GEMM.
+ * Count physical cores in the process affinity mask, at most 8. Results do
+ * not depend on the thread count: every output element is computed by one
+ * task in a fixed order. */
+int pk_default_threads(void) {
+    int t = 0;
+#ifdef _WIN32
+    DWORD_PTR pm = 0, sm = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm) || !pm) pm = ~(DWORD_PTR)0;
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
+    uint8_t *buf = len ? malloc(len) : NULL;
+    if (buf && GetLogicalProcessorInformationEx(RelationProcessorCore, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)buf, &len)) {
+        for (DWORD off = 0; off < len; ) {
+            PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX p = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)(buf + off);
+            if (p->Size == 0) break;
+            if (p->Relationship == RelationProcessorCore && p->Processor.GroupCount >= 1 &&
+                p->Processor.GroupMask[0].Group == 0 && (p->Processor.GroupMask[0].Mask & pm)) t++;
+            off += p->Size;
+        }
+    }
+    free(buf);
+    if (t < 1) t = (int)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN); t = n > 0 ? (int)n : 1;
+#endif
+    if (t > 8) t = 8;
+    if (t < 1) t = 1;
+    return t;
+}
+
+/* Eagle Ear C: warm-up. Ask the OS to read the whole mapped range in large
+ * I/Os first (Windows 8+), then touch one byte per page so it is resident. */
+void pk_prefetch(const void *base, size_t size) {
+    if (!base || !size) return;
+#if defined(_WIN32) && defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0602
+    WIN32_MEMORY_RANGE_ENTRY r; r.VirtualAddress = (PVOID)base; r.NumberOfBytes = size;
+    PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0);
+#endif
+    volatile unsigned s = 0; const volatile uint8_t *b = base;
+    for (size_t i = 0; i < size; i += 4096) s += b[i];
+    (void)s;
 }
 float pk_bf16_to_f32(uint16_t h) { uint32_t u = (uint32_t)h << 16; float f; memcpy(&f, &u, 4); return f; }
 static float f16_to_f32(uint16_t h) {
@@ -197,7 +315,15 @@ static const char *skip_value(const char *p, const char *e) {
     return p;
 }
 
+static int st_open(pk_st *st, const char *path);
+/* Eagle Ear C: on any failure the mapping, file handle and tensor table are
+ * released here, so a rejected file is not left mapped (and locked). */
 int pk_st_open(pk_st *st, const char *path) {
+    int rc = st_open(st, path);
+    if (rc) pk_st_close(st);
+    return rc;
+}
+static int st_open(pk_st *st, const char *path) {
     memset(st, 0, sizeof *st);
 #ifdef _WIN32
     HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);

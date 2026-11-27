@@ -6,9 +6,17 @@
 #include <string.h>
 #include <math.h>
 
+/* Returns the text (malloc), or NULL when memory ran out (Eagle Ear C: the
+ * process used to exit; now the transcription's buffers are freed and the
+ * caller reports it). Allocation happens on this thread only, between
+ * parallel jobs, so the pool is idle whenever the scope unwinds. */
 char *pk_run_transcribe(const pk_model *m, int threads, const float *x, int n, pk_timing *tm) {
+    pk_timing scratch, *volatile tmv = tm ? tm : &scratch;
     pk_pool_start(threads);
-    char *s = pk_transcribe(m, x, n, tm);
+    pk_oom_scope sc; char *volatile s = NULL;
+    pk_oom_enter(&sc);
+    if (setjmp(sc.jb) == 0) { s = pk_transcribe(m, x, n, tmv); pk_oom_leave(&sc, 0); }
+    else { pk_oom_leave(&sc, 1); s = NULL; memset(tmv, 0, sizeof *tmv); }
     pk_pool_stop();
     return s;
 }
@@ -20,7 +28,7 @@ char *pk_run_transcribe(const pk_model *m, int threads, const float *x, int n, p
 void pk_dict_init(pk_dict *d, const pk_model *m, int threads, pk_dict_emit_fn e, void *u) {
     memset(d, 0, sizeof *d);
     d->m = m; d->threads = threads; d->emit = e; d->u = u;
-    d->cap = 60 * PK_SR; d->seg = malloc(sizeof(float) * d->cap);
+    d->cap = 60 * PK_SR; d->seg = malloc(sizeof(float) * d->cap);   /* callers check d->seg */
     d->noise_db = -60; d->level_db = -90;
     d->hop = PK_SR * 4 / 10;      /* partial every 0.4 s of new audio (adaptive, see dict_step) */
     d->pause = PK_SR * 7 / 10;    /* 0.7 s pause finalizes */
@@ -47,6 +55,12 @@ static int is_filler(const char *s) {
 static void dict_decode(pk_dict *d, int end, int final) {
     pk_timing tm;
     char *s = pk_run_transcribe(d->m, d->threads, d->seg, end, &tm);
+    if (!s) {   /* Eagle Ear C: out of memory - say so, close the phrase, keep dictating */
+        d->emit("ERROR", d->segid, "out of memory: this phrase could not be transcribed", d->u);
+        d->last_dec_s = 0;
+        if (final) { d->speech_frames = 0; d->emit("FINAL", d->segid, "", d->u); d->segid++; free(d->partial); d->partial = NULL; }
+        return;
+    }
     d->last = tm; d->last_dec_s = tm.total_s;
     if (final) {
         if (d->speech_frames < 10 || is_filler(s)) s[0] = 0;   /* < 0.2 s of speech or a lone "uh": drop */

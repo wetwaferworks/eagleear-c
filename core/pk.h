@@ -21,6 +21,31 @@
 double pk_now(void);                        /* seconds, monotonic */
 void  *pk_alloc(size_t n);                  /* 64-byte aligned, zeroed */
 void   pk_free(void *p);
+/* Eagle Ear C: out-of-memory handling. Outside a scope, pk_alloc still
+ * prints a message and exits (tools and tests). Inside a scope (model load,
+ * transcription), a failed allocation jumps back to the scope's setjmp and
+ * everything allocated in the scope (pk_alloc / pk_xmalloc / pk_xrealloc)
+ * is released, so the caller gets an error instead of a dead process:
+ *     pk_oom_scope sc; pk_oom_enter(&sc);
+ *     if (setjmp(sc.jb) == 0) { ...work...; pk_oom_leave(&sc, 0); }
+ *     else { pk_oom_leave(&sc, 1); ...report "out of memory"... }
+ * Allocations are made on the calling thread only (never in pool tasks). */
+#include <setjmp.h>
+typedef struct pk_oom_scope {
+    jmp_buf jb;
+    struct pk_oom_scope *prev;
+    void **live; unsigned char *aligned; int n, cap;
+} pk_oom_scope;
+void   pk_oom_enter(pk_oom_scope *s);
+void   pk_oom_leave(pk_oom_scope *s, int release);   /* release = free what is still tracked */
+void   pk_oom_fail(void);                            /* jump to the scope (or exit outside one) */
+void  *pk_xmalloc(size_t n);                         /* malloc that never returns NULL; free with pk_xfree/free */
+void  *pk_xrealloc(void *p, size_t n);
+void   pk_xfree(void *p);
+#define PK_ERR_NOMEM (-12)
+int    pk_default_threads(void);   /* min(8, physical cores this process may run on) */
+void  *pk_alloc_keep(size_t n);    /* like pk_alloc but never tracked by a scope; NULL on failure */
+void   pk_prefetch(const void *base, size_t size);   /* read a mapped range in (warm-up) */
 float  pk_bf16_to_f32(uint16_t h);
 
 /* ---------- thread pool (lock-free fork/join) ---------- */
@@ -132,6 +157,10 @@ typedef struct {
     pk_mel mel;
     char **pieces; int n_pieces;
     pk_st st;
+    /* Eagle Ear C: relative-position table cache (positions pe_max-1 .. -(pe_max-1)),
+     * filled on first use by pk_encode with the same formula, so the values are
+     * bit-for-bit what a per-call table holds. One transcription at a time. */
+    float *pe_cache; int pe_max;
 } pk_model;
 
 int  pk_model_check_dims(const pk_model *m, int stage);   /* 0 when the shapes fit the runtime */
@@ -164,5 +193,18 @@ void    pk_mic_close(pk_mic *m);
 const char *pk_mic_describe(pk_mic *m);
 unsigned pk_mic_gaps(const pk_mic *m);   /* Eagle Ear C: lost-audio gaps since start */
 int     pk_mic_list(void);   /* prints active capture endpoints */
+
+/* Eagle Ear C: capture thread. Owns a pk_mic on its own thread and copies
+ * audio into a ring every 10 ms, so a decode that outlasts the 2 s WASAPI
+ * buffer no longer loses audio. One producer (the capture thread), one
+ * consumer (the caller); Interlocked indices and two events, no mutex. */
+typedef struct pk_cap pk_cap;
+pk_cap *pk_cap_new(int ring_seconds, char *err, int errlen);   /* starts the thread; no device yet */
+int     pk_cap_open(pk_cap *c, char *msg, int msglen);   /* open the device: 0 + description, or -1 + error */
+int     pk_cap_start(pk_cap *c, char *msg, int msglen);  /* open if needed, empty the ring, start */
+void    pk_cap_stop(pk_cap *c);                          /* drain the endpoint into the ring, then stop */
+int     pk_cap_read(pk_cap *c, float *dst, int cap);     /* >= 0 samples; -1 once the device is lost and the ring is empty */
+unsigned pk_cap_lost_audio(const pk_cap *c);             /* ring overflows + WASAPI gaps since start */
+void    pk_cap_free(pk_cap *c);                          /* stop, close the device, join the thread */
 
 #endif

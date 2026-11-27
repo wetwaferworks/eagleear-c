@@ -82,7 +82,7 @@ void pk_spm_free(char **pieces, int npieces) {
 
 char *pk_spm_detok(char **pieces, int npieces, const int *ids, int n) {
     size_t cap = 64; for (int i = 0; i < n; i++) if (ids[i] >= 0 && ids[i] < npieces) cap += strlen(pieces[ids[i]]) + 1;
-    char *o = malloc(cap); size_t w = 0;
+    char *o = pk_xmalloc(cap); size_t w = 0;
     for (int i = 0; i < n; i++) {
         int id = ids[i]; if (id < 0 || id >= npieces) continue;
         int type = g_types ? g_types[id] : 1;

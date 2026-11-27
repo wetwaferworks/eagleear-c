@@ -276,6 +276,65 @@ static void test_st_shapes(void) {
     remove("pk_st_shape.st");
 }
 
+/* Eagle Ear C: the four malformed headers from the code review. Before the
+ * bounded parser, the first crashed (NULL dereference) and the other three
+ * never returned. pk_st_open and pk_model_load must reject each one. */
+#ifdef _WIN32
+#include <direct.h>
+#define MKDIR(p) _mkdir(p)
+#define SEP "\\"
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#define MKDIR(p) mkdir(p, 0700)
+#define SEP "/"
+#endif
+static void test_st_malformed(void) {
+    static const struct { const char *name, *json; } bad[] = {
+        { "truncated dtype string", "{\"a\":{\"dtype\":\"F3" },
+        { "non-digit shape [x]", "{\"a\":{\"dtype\":\"F32\",\"shape\":[x],\"data_offsets\":[0,4]}}" },
+        { "truncated shape [1,2", "{\"a\":{\"dtype\":\"F32\",\"shape\":[1,2" },
+        { "shape without brackets", "{\"a\":{\"dtype\":\"F32\",\"shape\":1,\"data_offsets\":[0,4]}}" },
+    };
+    MKDIR("pk_bad_model");
+    for (int i = 0; i < 4; i++) {
+        pk_st st; memset(&st, 0, sizeof st);
+        int rc = -99;
+        if (write_st("pk_bad.st", bad[i].json, NULL, 0) == 0) { rc = pk_st_open(&st, "pk_bad.st"); if (rc == 0) pk_st_close(&st); }
+        CHECK(rc != 0 && rc != -99, "pk_st_open rejects a malformed header: %s (rc=%d)", bad[i].name, rc);
+        remove("pk_bad.st");
+        int lrc = -99;
+        if (write_st("pk_bad_model" SEP "model_weights.safetensors", bad[i].json, NULL, 0) == 0) {
+            pk_model m; lrc = pk_model_load(&m, "pk_bad_model"); if (lrc == 0) pk_model_free(&m);
+        }
+        CHECK(lrc != 0 && lrc != -99, "pk_model_load fails cleanly on a model with a malformed header: %s (rc=%d)", bad[i].name, lrc);
+        remove("pk_bad_model" SEP "model_weights.safetensors");
+    }
+#ifdef _WIN32
+    _rmdir("pk_bad_model");
+#else
+    rmdir("pk_bad_model");
+#endif
+}
+/* Eagle Ear C: out of memory inside a scope unwinds to the scope and frees
+ * what it allocated, instead of exiting the process */
+static void test_oom_scope(void) {
+    pk_oom_scope sc; volatile int stage = 0;
+    pk_oom_enter(&sc);
+    if (setjmp(sc.jb) == 0) {
+        void *a = pk_alloc(1000); char *b = pk_xmalloc(10); b = pk_xrealloc(b, 100000); (void)a; (void)b;
+        stage = 1;
+        pk_alloc((size_t)1 << 60);   /* cannot succeed */
+        stage = 2;
+        pk_oom_leave(&sc, 0);
+    } else pk_oom_leave(&sc, 1);
+    CHECK(stage == 1, "pk_alloc out of memory inside a scope unwinds to it (stage %d)", stage);
+    void *p = pk_alloc(64); pk_free(p);   /* the scope is gone: normal allocation works */
+    CHECK(p != NULL, "allocation works after an out-of-memory unwind");
+    int t = pk_default_threads();
+    CHECK(t >= 1 && t <= 8, "default thread count %d is within 1..8", t);
+}
+
 static void test_with_model(const char *dir) {
     pk_model m; if (pk_model_load(&m, dir)) { CHECK(0, "model load %s", dir); return; }
     CHECK(m.n_layers == 24 && m.d_model == 1024 && m.n_heads == 8 && m.vocab == 1024 && m.is_tdt == 1 && m.n_dur == 5,
@@ -288,11 +347,17 @@ static void test_with_model(const char *dir) {
     CHECK(m.n_pieces == 1024, "tokenizer.model pieces %d (piece[1]='%s')", m.n_pieces, m.n_pieces > 1 ? m.pieces[1] : "");
     int ids[] = { 5, 40 }; char *s = pk_detok(&m, ids, 2);
     CHECK(!strcmp(s, "the you"), "detok real vocab [5,40] -> '%s'", s); free(s);
+    /* Eagle Ear C: unload and load again (pk_model_free used to free only the mapping) */
+    pk_model_free(&m);
+    int rc = pk_model_load(&m, dir);
+    CHECK(rc == 0 && m.n_layers == 24 && m.n_pieces == 1024, "model frees and loads again (rc=%d)", rc);
+    if (!rc) pk_model_free(&m);
 }
 
 int main(int argc, char **argv) {
     test_fft(); test_gemm(1); test_gemm(8); test_pool(); test_resample(); test_wav(); test_mel_synthetic(); test_spm_synth(); test_st_bounds();
     test_wav_hostile(); test_spm_hostile(); test_model_dims(); test_st_shapes();
+    test_st_malformed(); test_oom_scope();
     if (argc > 1) test_with_model(argv[1]);
     printf("%d PASS / %d FAIL\n", passes, fails);
     return fails ? 1 : 0;

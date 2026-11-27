@@ -39,20 +39,25 @@ EE_API const char *ee_version_string(void);
  * models\parakeet-tdt-0.6b-v2. Writes the chosen path into buf. */
 EE_API const char *ee_resolve_model_dir(const char *arg, char *buf, int cap);
 
-/* threads <= 0: EAGLE_EAR_THREADS / PARAKEET_THREADS, else min(8, CPUs). */
+/* threads <= 0: EAGLE_EAR_THREADS / PARAKEET_THREADS, else min(8, physical
+ * cores the process may run on). Results do not depend on the thread count. */
 EE_API ee_engine *ee_open(const char *model_dir, int threads, char *err, int errlen);
 EE_API void ee_close(ee_engine *e);
 EE_API int  ee_threads(const ee_engine *e);
 EE_API const char *ee_model_info(const ee_engine *e);   /* "24L d1024 TDT vocab=1024 mel=128" */
 EE_API void ee_warm(ee_engine *e);                        /* page in weights + a 1 s decode */
 
-/* Text results are UTF-8, malloc'd by the library: release with ee_free. */
+/* Text results are UTF-8, malloc'd by the library: release with ee_free.
+ * NULL means bad arguments, an unreadable WAV (*rc != 0) or out of memory;
+ * the engine stays usable. Dictation reports out of memory as an "ERROR"
+ * event and closes the phrase. */
 EE_API char *ee_transcribe_pcm(ee_engine *e, const float *pcm16k_mono, int n, ee_timing *tm);
 /* WAV PCM 8/16/24/32 or float, any rate or channel count. NULL + *rc != 0 on error. */
 EE_API char *ee_transcribe_wav(ee_engine *e, const char *path, ee_timing *tm, int *rc);
 EE_API void  ee_free(void *p);
 
-/* Streaming dictation. Events: PARTIAL seg text, FINAL seg text, STAT seg stats. */
+/* Streaming dictation. Events: PARTIAL seg text, FINAL seg text, STAT seg stats,
+ * ERROR seg message. */
 typedef void (*ee_event_fn)(const char *kind, int seg, const char *text, void *user);
 EE_API ee_dictation *ee_dictation_new(ee_engine *e, ee_event_fn fn, void *user);
 EE_API void ee_dictation_push(ee_dictation *d, const float *pcm16k_mono, int n);

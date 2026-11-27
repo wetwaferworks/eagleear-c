@@ -53,21 +53,20 @@ const char *ee_resolve_model_dir(const char *arg, char *buf, int cap) {
 
 static int default_threads(void) {
     const char *e = getenv("EAGLE_EAR_THREADS"); if (!e || !*e) e = getenv("PARAKEET_THREADS");
-    if (e && atoi(e) > 0) return atoi(e);
-#ifdef _WIN32
-    DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-#else
-    long n = 8;
-#endif
-    int t = (int)n; if (t > 8) t = 8; if (t < 1) t = 1; return t;
+    if (e && atoi(e) > 0) return atoi(e) > 64 ? 64 : atoi(e);
+    return pk_default_threads();
 }
 
 ee_engine *ee_open(const char *model_dir, int threads, char *err, int errlen) {
     ee_engine *e = calloc(1, sizeof *e);
     if (!e) { if (err) snprintf(err, errlen, "out of memory"); return NULL; }
     char buf[1024]; const char *dir = ee_resolve_model_dir(model_dir, buf, sizeof buf);
-    if (pk_model_load(&e->m, dir)) {
-        if (err) snprintf(err, errlen, "cannot load model from %s", dir);
+    int lrc = pk_model_load(&e->m, dir);
+    if (lrc) {
+        if (err) {
+            if (lrc == PK_ERR_NOMEM) snprintf(err, errlen, "not enough memory to load the model from %s", dir);
+            else snprintf(err, errlen, "cannot load model from %s", dir);
+        }
         pk_model_free(&e->m);   /* Eagle Ear C: a failed load used to keep the mapping, handles and copies */
         free(e); return NULL;
     }
@@ -81,7 +80,7 @@ int ee_threads(const ee_engine *e) { return e ? e->threads : 0; }
 const char *ee_model_info(const ee_engine *e) { return e ? e->info : ""; }
 void ee_warm(ee_engine *e) {
     if (!e) return;
-    volatile unsigned s = 0; for (size_t i = 0; i < e->m.st.size; i += 4096) s += e->m.st.base[i]; (void)s;
+    pk_prefetch(e->m.st.base, e->m.st.size);
     float *z = calloc(EE_SAMPLE_RATE, sizeof(float)); pk_timing tm;
     if (z) { free(pk_run_transcribe(&e->m, e->threads, z, EE_SAMPLE_RATE, &tm)); free(z); }
 }

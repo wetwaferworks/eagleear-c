@@ -63,7 +63,7 @@ int pk_mel_compute(const pk_mel *m, const float *x, int n, float **out) {
     int T = n / PK_HOP;
     if (T < 1) { *out = NULL; return 0; }
     const int nm = m->nmel;
-    float *pe = malloc(sizeof(float) * n);
+    float *pe = pk_xmalloc(sizeof(float) * n);
     pe[0] = x[0];
     for (int i = 1; i < n; i++) pe[i] = x[i] - m->preemph * x[i - 1];
     float *o = pk_alloc(sizeof(float) * (size_t)T * nm);
@@ -81,7 +81,7 @@ int pk_mel_compute(const pk_mel *m, const float *x, int n, float **out) {
             o[(size_t)t * nm + j] = logf(s + m->log_guard);
         }
     }
-    free(pe);
+    pk_xfree(pe);
     for (int j = 0; j < nm; j++) {
         double mean = 0, var = 0;
         for (int t = 0; t < T; t++) mean += o[(size_t)t * nm + j];

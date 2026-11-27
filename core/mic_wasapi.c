@@ -1,5 +1,6 @@
 /* parakeet-c mic capture: WASAPI shared mode, default capture endpoint,
- * polled from the caller's single thread (no capture thread, no locks).
+ * polled from one thread (no locks). Eagle Ear C adds pk_cap (bottom of
+ * this file): a capture thread + ring for callers that decode in between.
  * Asks Windows for 16 kHz mono float with AUTOCONVERTPCM; if the endpoint
  * refuses, captures the mix format and runs our own streaming windowed-sinc
  * resampler + downmix. */
@@ -213,7 +214,115 @@ void pk_mic_close(pk_mic *m) {
     if (m->en) IMMDeviceEnumerator_Release(m->en);
     free(m->hist); free(m);
 }
+
+/* ------------------------------------------------------------ capture thread */
+enum { CAPQ_NONE, CAPQ_OPEN, CAPQ_START, CAPQ_STOP, CAPQ_QUIT };
+struct pk_cap {
+    HANDLE th, wake, ack;
+    volatile LONG req, rc, lost, overflow;
+    volatile LONG64 w, r;            /* total samples written / read */
+    float *ring; int n;
+    pk_mic *mic; int running; float *tmp; unsigned gaps0;
+    char msg[512];                   /* valid after the ack */
+};
+static void cap_ring_write(pk_cap *c, const float *x, int n) {   /* capture thread */
+    LONG64 w = InterlockedCompareExchange64(&c->w, 0, 0), r = InterlockedCompareExchange64(&c->r, 0, 0);
+    LONG64 room = c->n - (w - r);
+    if (n > room) { InterlockedIncrement(&c->overflow); n = (int)room; }   /* caller 30 s behind: drop the newest */
+    for (int i = 0; i < n; i++) c->ring[(w + i) % c->n] = x[i];
+    InterlockedExchange64(&c->w, w + n);   /* full barrier: samples before the index */
+}
+static DWORD WINAPI cap_main(LPVOID arg) {
+    pk_cap *c = arg;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    for (;;) {
+        int req = (int)InterlockedExchange(&c->req, CAPQ_NONE);
+        if (req != CAPQ_NONE) {
+            LONG rc = 0;
+            if ((req == CAPQ_OPEN || req == CAPQ_START) && !c->mic) {
+                c->mic = pk_mic_open(c->msg, sizeof c->msg);
+                if (!c->mic) rc = -1;
+            }
+            if (!rc && req == CAPQ_OPEN) snprintf(c->msg, sizeof c->msg, "%s", pk_mic_describe(c->mic));
+            if (!rc && req == CAPQ_START && !c->running) {
+                InterlockedExchange64(&c->r, InterlockedCompareExchange64(&c->w, 0, 0));   /* empty ring (the reader waits on the ack) */
+                if (pk_mic_start(c->mic)) { snprintf(c->msg, sizeof c->msg, "microphone would not start"); pk_mic_close(c->mic); c->mic = NULL; rc = -1; }
+                else { c->running = 1; c->gaps0 = 0; InterlockedExchange(&c->lost, 0); InterlockedExchange(&c->overflow, 0); snprintf(c->msg, sizeof c->msg, "%s", pk_mic_describe(c->mic)); }
+            }
+            if (req == CAPQ_STOP || req == CAPQ_QUIT) {
+                if (c->running) { int k; while ((k = pk_mic_read(c->mic, c->tmp, PK_SR * 4)) > 0) cap_ring_write(c, c->tmp, k); c->gaps0 = pk_mic_gaps(c->mic); pk_mic_stop(c->mic); c->running = 0; }
+                if (req == CAPQ_QUIT && c->mic) { pk_mic_close(c->mic); c->mic = NULL; }
+            }
+            InterlockedExchange(&c->rc, rc);
+            SetEvent(c->ack);
+            if (req == CAPQ_QUIT) return 0;
+        }
+        if (c->running) {
+            int k = pk_mic_read(c->mic, c->tmp, PK_SR * 4);
+            if (k > 0) cap_ring_write(c, c->tmp, k);
+            else if (k < 0) { c->gaps0 = pk_mic_gaps(c->mic); pk_mic_stop(c->mic); pk_mic_close(c->mic); c->mic = NULL; c->running = 0; InterlockedExchange(&c->lost, 1); }
+        }
+        WaitForSingleObject(c->wake, c->running ? 10 : INFINITE);
+    }
+}
+static int cap_call(pk_cap *c, int req) {
+    InterlockedExchange(&c->req, req); SetEvent(c->wake);
+    WaitForSingleObject(c->ack, INFINITE);
+    return (int)InterlockedCompareExchange(&c->rc, 0, 0);
+}
+pk_cap *pk_cap_new(int ring_seconds, char *err, int errlen) {
+    if (ring_seconds < 2) ring_seconds = 2;
+    if (ring_seconds > 600) ring_seconds = 600;
+    pk_cap *c = calloc(1, sizeof *c);
+    if (c) { c->n = ring_seconds * PK_SR; c->ring = malloc(sizeof(float) * c->n); c->tmp = malloc(sizeof(float) * PK_SR * 4); }
+    if (c && c->ring && c->tmp) {
+        c->wake = CreateEventW(NULL, FALSE, FALSE, NULL); c->ack = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (c->wake && c->ack) c->th = CreateThread(NULL, 1 << 18, cap_main, c, 0, NULL);
+        if (c->th) return c;
+    }
+    if (err) snprintf(err, errlen, "cannot start the capture thread (out of memory or resources)");
+    if (c) { if (c->wake) CloseHandle(c->wake); if (c->ack) CloseHandle(c->ack); free(c->ring); free(c->tmp); free(c); }
+    return NULL;
+}
+static int cap_msg_call(pk_cap *c, int req, char *msg, int msglen) {
+    if (!c) { if (msg) snprintf(msg, msglen, "no capture"); return -1; }
+    int rc = cap_call(c, req);
+    if (msg) snprintf(msg, msglen, "%s", c->msg);
+    return rc;
+}
+int pk_cap_open(pk_cap *c, char *msg, int msglen) { return cap_msg_call(c, CAPQ_OPEN, msg, msglen); }
+int pk_cap_start(pk_cap *c, char *msg, int msglen) { return cap_msg_call(c, CAPQ_START, msg, msglen); }
+void pk_cap_stop(pk_cap *c) { if (c) cap_call(c, CAPQ_STOP); }
+int pk_cap_read(pk_cap *c, float *dst, int cap) {
+    if (!c || !dst || cap <= 0) return 0;
+    LONG64 w = InterlockedCompareExchange64(&c->w, 0, 0), r = InterlockedCompareExchange64(&c->r, 0, 0);
+    int n = (int)(w - r < cap ? w - r : cap);
+    if (n == 0 && InterlockedCompareExchange(&c->lost, 0, 0)) return -1;
+    for (int i = 0; i < n; i++) dst[i] = c->ring[(r + i) % c->n];
+    InterlockedExchange64(&c->r, r + n);
+    return n;
+}
+unsigned pk_cap_lost_audio(const pk_cap *c) {
+    if (!c) return 0;
+    /* pk_mic_gaps is read on the capture thread at stop or loss; while running, the ring count is what the reader controls */
+    return (unsigned)c->overflow + c->gaps0;
+}
+void pk_cap_free(pk_cap *c) {
+    if (!c) return;
+    cap_call(c, CAPQ_QUIT);
+    WaitForSingleObject(c->th, INFINITE);
+    CloseHandle(c->th); CloseHandle(c->wake); CloseHandle(c->ack);
+    free(c->ring); free(c->tmp); free(c);
+}
 #else
+struct pk_cap { int dummy; };
+pk_cap *pk_cap_new(int s, char *err, int errlen) { (void)s; if (err) snprintf(err, errlen, "mic capture is WASAPI (Windows) only"); return NULL; }
+int pk_cap_open(pk_cap *c, char *m, int l) { (void)c; if (m) snprintf(m, l, "mic capture is WASAPI (Windows) only"); return -1; }
+int pk_cap_start(pk_cap *c, char *m, int l) { return pk_cap_open(c, m, l); }
+void pk_cap_stop(pk_cap *c) { (void)c; }
+int pk_cap_read(pk_cap *c, float *d, int n) { (void)c; (void)d; (void)n; return -1; }
+unsigned pk_cap_lost_audio(const pk_cap *c) { (void)c; return 0; }
+void pk_cap_free(pk_cap *c) { (void)c; }
 struct pk_mic { int dummy; };
 pk_mic *pk_mic_open(char *err, int errlen) { snprintf(err, errlen, "mic capture is WASAPI (Windows) only"); return NULL; }
 int pk_mic_list(void) { printf("mic capture is WASAPI (Windows) only\n"); return -1; }
