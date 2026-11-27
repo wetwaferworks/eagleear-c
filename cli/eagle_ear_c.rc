@@ -1,0 +1,30 @@
+// Eagle Ear C resources: app icon + version info.
+// App icon: the Eagle Ear C corner-badge icon (option 1, chosen by JD) by CloudAtlas,
+// derived from the Eagle Ear v7 brand (assets\icons\eagle-ear-c-app.ico = eagle-ear-c.ico).
+#include <winver.h>
+1 ICON "..\\assets\\icons\\eagle-ear-c-app.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Wet Wafer Works"
+      VALUE "FileDescription", "Eagle Ear C - native speech-to-text (NVIDIA Parakeet TDT, CPU)"
+      VALUE "FileVersion", "1.0.0.0"
+      VALUE "ProductName", "Eagle Ear C"
+      VALUE "ProductVersion", "1.0.0.0"
+      VALUE "OriginalFilename", "eagle_ear_c.exe"
+      VALUE "LegalCopyright", "Copyright (c) 2026 Wet Wafer Works. MIT License."
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

@@ -1,0 +1,17 @@
+# build outputs and intermediates
+bin/
+obj/
+*.obj
+*.pdb
+*.ilk
+*.exp
+# scratch: reference builds, comparison outputs, fixtures (may hold transcripts)
+_work/
+# machine-local model path (never committed)
+eagle-ear-model.txt
+*.local.*
+# model weights never go in git
+*.safetensors
+*.nemo
+# agent working notes (not part of the project)
+STATE.md
