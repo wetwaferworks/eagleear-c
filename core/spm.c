@@ -69,9 +69,15 @@ int pk_spm_load(const char *path, char ***pieces, int *n) {
     }
     free(b);
     if (bad || !cnt) { for (int i = 0; i < cnt; i++) free(out[i]); free(out); free(types); return bad ? -3 : -2; }
+    free(g_types);   /* Eagle Ear C: a reload replaced the table and leaked the old one */
     g_types = types;
     *pieces = out; *n = cnt;
     return 0;
+}
+
+void pk_spm_free(char **pieces, int npieces) {
+    if (pieces) { for (int i = 0; i < npieces; i++) free(pieces[i]); free(pieces); }
+    free(g_types); g_types = NULL;   /* single model per process: see g_types */
 }
 
 char *pk_spm_detok(char **pieces, int npieces, const int *ids, int n) {

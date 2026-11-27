@@ -151,6 +151,7 @@ char *pk_transcribe(const pk_model *m, const float *x, int n, pk_timing *tm);
 /* ---------- tokenizer ---------- */
 int pk_spm_load(const char *path, char ***pieces, int *n);   /* SentencePiece ModelProto */
 char *pk_spm_detok(char **pieces, int npieces, const int *ids, int n);
+void  pk_spm_free(char **pieces, int npieces);   /* Eagle Ear C: frees the piece table (and the type table) */
 
 /* ---------- mic (WASAPI shared, event-free polling, single thread) ---------- */
 typedef struct pk_mic pk_mic;

@@ -66,7 +66,11 @@ ee_engine *ee_open(const char *model_dir, int threads, char *err, int errlen) {
     ee_engine *e = calloc(1, sizeof *e);
     if (!e) { if (err) snprintf(err, errlen, "out of memory"); return NULL; }
     char buf[1024]; const char *dir = ee_resolve_model_dir(model_dir, buf, sizeof buf);
-    if (pk_model_load(&e->m, dir)) { if (err) snprintf(err, errlen, "cannot load model from %s", dir); free(e); return NULL; }
+    if (pk_model_load(&e->m, dir)) {
+        if (err) snprintf(err, errlen, "cannot load model from %s", dir);
+        pk_model_free(&e->m);   /* Eagle Ear C: a failed load used to keep the mapping, handles and copies */
+        free(e); return NULL;
+    }
     e->threads = threads > 0 ? threads : default_threads();
     snprintf(e->info, sizeof e->info, "%dL d%d %s vocab=%d mel=%d", e->m.n_layers, e->m.d_model,
              e->m.is_tdt == 1 ? "TDT" : e->m.is_tdt == 2 ? "CTC" : "RNNT", e->m.vocab, e->m.mel.nmel);

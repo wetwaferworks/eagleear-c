@@ -199,8 +199,8 @@ int pk_model_load(pk_model *m, const char *dir) {
         if (L->dw_b && pk_tensor_numel(pk_st_get(&m->st, P("conv.depthwise_conv.bias"))) != D) { fprintf(stderr, "parakeet-c: bad depthwise bias\n"); err = 1; }
         float *bw = getf_n(m, P("conv.batch_norm.weight"), D, &err), *bb = getf_n(m, P("conv.batch_norm.bias"), D, &err);
         float *bm = getf_n(m, P("conv.batch_norm.running_mean"), D, &err), *bv = getf_n(m, P("conv.batch_norm.running_var"), D, &err);
-        if (err) return -1;
-        if (pk_model_check_layer(m, L)) return -1;
+        if (err) { pk_free(bw); pk_free(bb); pk_free(bm); pk_free(bv); return -1; }
+        if (pk_model_check_layer(m, L)) { pk_free(bw); pk_free(bb); pk_free(bm); pk_free(bv); return -1; }
         L->bn_scale = pk_alloc(sizeof(float) * m->d_model); L->bn_shift = pk_alloc(sizeof(float) * m->d_model);
         for (int c = 0; c < m->d_model; c++) {
             double s = bw[c] / sqrt((double)bv[c] + 1e-5);
@@ -229,7 +229,7 @@ int pk_model_load(pk_model *m, const char *dir) {
             snprintf(nm, sizeof nm, "decoder.prediction.dec_rnn.lstm.weight_hh_l%d", l); m->lstm_whh[l] = getf_n(m, nm, 4 * PH * PH, &err);
             snprintf(nm, sizeof nm, "decoder.prediction.dec_rnn.lstm.bias_ih_l%d", l); float *b1 = getf_n(m, nm, 4 * PH, &err);
             snprintf(nm, sizeof nm, "decoder.prediction.dec_rnn.lstm.bias_hh_l%d", l); float *b2 = getf_n(m, nm, 4 * PH, &err);
-            if (err) return -1;
+            if (err) { pk_free(b1); pk_free(b2); return -1; }
             m->lstm_b[l] = pk_alloc(sizeof(float) * 4 * m->pred_hidden);
             for (int i = 0; i < 4 * m->pred_hidden; i++) m->lstm_b[l][i] = b1[i] + b2[i];
             pk_free(b1); pk_free(b2);
@@ -265,7 +265,29 @@ int pk_model_load(pk_model *m, const char *dir) {
     }
     return 0;
 }
-void pk_model_free(pk_model *m) { pk_st_close(&m->st); /* process exit frees the rest */ }
+/* Eagle Ear C: free everything pk_model_load allocated, so a GUI can unload
+ * and reload the model (or retry a failed load) without leaking ~30 MB and
+ * the file mapping each time. Safe on a partly loaded model (pk_model_load
+ * zeroes *m first; pk_free/free accept NULL). */
+static void lin_free(pk_lin *l) { pk_free((void *)l->wf); pk_free(l->b); l->wf = NULL; l->b = NULL; }
+void pk_model_free(pk_model *m) {
+    float **f[] = { &m->c0_w, &m->c0_b, &m->c2_w, &m->c2_b, &m->c3_w, &m->c3_b, &m->c5_w, &m->c5_b, &m->c6_w, &m->c6_b,
+                    &m->embed, &m->lstm_wih[0], &m->lstm_wih[1], &m->lstm_whh[0], &m->lstm_whh[1], &m->lstm_b[0], &m->lstm_b[1],
+                    &m->mel.fb, &m->mel.window };
+    for (size_t i = 0; i < sizeof f / sizeof f[0]; i++) { pk_free(*f[i]); *f[i] = NULL; }
+    lin_free(&m->pre_out); lin_free(&m->j_enc); lin_free(&m->j_pred); lin_free(&m->j_out); lin_free(&m->ctc);
+    if (m->L) for (int i = 0; i < m->n_layers; i++) {
+        pk_layer *L = &m->L[i];
+        float *v[] = { L->ln_ff1_w, L->ln_ff1_b, L->ln_att_w, L->ln_att_b, L->ln_conv_w, L->ln_conv_b, L->ln_ff2_w, L->ln_ff2_b,
+                       L->ln_out_w, L->ln_out_b, L->bias_u, L->bias_v, L->dw, L->dw_b, L->bn_scale, L->bn_shift };
+        for (size_t k = 0; k < sizeof v / sizeof v[0]; k++) pk_free(v[k]);
+        pk_lin *ls[] = { &L->ff1_1, &L->ff1_2, &L->ff2_1, &L->ff2_2, &L->q, &L->k, &L->v, &L->o, &L->pos, &L->pw1, &L->pw2 };
+        for (size_t k = 0; k < sizeof ls / sizeof ls[0]; k++) lin_free(ls[k]);
+    }
+    free(m->L); m->L = NULL;
+    pk_spm_free(m->pieces, m->n_pieces); m->pieces = NULL; m->n_pieces = 0;
+    pk_st_close(&m->st);
+}
 
 /* ------------------------------------------------------------ row-parallel ops */
 typedef struct {
