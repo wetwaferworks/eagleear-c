@@ -89,7 +89,7 @@ int WINAPI GdipDrawPath(GpGraphics *g, GpPen *pen, GpPath *p);
 #define WM_EE_EVENT  (WM_APP + 1)
 #define WM_EE_TRAY   (WM_APP + 2)
 #define WM_EE_REMOTE (WM_APP + 3)
-enum { EVT_LOADING = 1, EVT_READY, EVT_LOADFAIL, EVT_UNLOADED, EVT_REC, EVT_PARTIAL, EVT_FINAL, EVT_DONE, EVT_LEVEL, EVT_ERR, EVT_NOAUDIO };
+enum { EVT_LOADING = 1, EVT_READY, EVT_LOADFAIL, EVT_UNLOADED, EVT_REC, EVT_PARTIAL, EVT_FINAL, EVT_DONE, EVT_LEVEL, EVT_ERR, EVT_NOAUDIO, EVT_FAIL };
 enum { RC_SHOW = 1, RC_HIDE, RC_TOGGLE, RC_RECORD, RC_QUIT };
 enum { T_ANIM = 1, T_PTT, T_TYPED, T_PASTEWATCH, T_FLASH, T_SAVE };
 enum { HK_MAIN = 1 };
@@ -215,6 +215,7 @@ static void on_dict_event(const char *kind, int seg, const char *text, void *use
     (void)seg; (void)user;
     if (!strcmp(kind, "PARTIAL")) post_ev(EVT_PARTIAL, text);
     else if (!strcmp(kind, "FINAL")) post_ev(EVT_FINAL, text);
+    else if (!strcmp(kind, "ERROR")) { logf_("decode error: %s", text); post_ev(EVT_FAIL, text); }   /* out of memory during a decode */
 }
 
 /* ------------------------------------------------------------ capture thread
@@ -256,11 +257,13 @@ static int cap_call(int req) {                     /* engine thread: blocking re
 static DWORD WINAPI capture_main(LPVOID arg) {
     (void)arg;
     ee_mic *mic = NULL; int running = 0; float *tmp = malloc(sizeof(float) * 16000 * 4);
+    if (!tmp) snprintf(g_cap_msg, sizeof g_cap_msg, "out of memory");
     for (;;) {
         int req = (int)InterlockedExchange(&g_cap_req, CAP_NONE);
         if (req != CAP_NONE) {
             LONG rc = 0;
-            if (req == CAP_START && !running) {
+            if (req == CAP_START && !running && !tmp) rc = -1;
+            else if (req == CAP_START && !running) {
                 if (!mic) mic = ee_mic_open(g_cap_msg, sizeof g_cap_msg);
                 if (!mic) rc = -1;
                 else if (ee_mic_start(mic)) { snprintf(g_cap_msg, sizeof g_cap_msg, "microphone would not start"); ee_mic_close(mic); mic = NULL; rc = -1; }
@@ -295,10 +298,9 @@ static DWORD WINAPI engine_main(LPVOID arg) {
         if (want_load && !e) {
             want_load = 0;
             char *mu = w2u(model_w), dir[1024];
+            /* configured folder, else EAGLE_EAR_MODEL / PARAKEET_MODEL, eagle-ear-model.txt
+             * next to the exe, models\parakeet-tdt-0.6b-v2 (no machine-specific default) */
             ee_resolve_model_dir(*mu ? mu : NULL, dir, sizeof dir);
-            /* no configured/found model: the standard machine location */
-            char probe[1100]; snprintf(probe, sizeof probe, "%s\\model_weights.safetensors", dir);
-            if (!*mu && GetFileAttributesA(probe) == INVALID_FILE_ATTRIBUTES) snprintf(dir, sizeof dir, "D:\\models\\parakeet-tdt-0.6b-v2");
             free(mu);
             post_ev(EVT_LOADING, dir);
             double t0 = NOW();
@@ -1148,6 +1150,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case EVT_LEVEL: g_level = (float)((int)lp & 0xFFFF) / 1000.f; g_speaking = ((int)lp >> 16) & 1; break;
         case EVT_ERR: g_start_pending = 0; swprintf(g_status_err, 400, L"Microphone: %ls", s ? s : L"?"); break;
         case EVT_NOAUDIO: flash(L"No sound from the microphone (muted?)", C_AMBER); break;
+        case EVT_FAIL: swprintf(g_status_err, 400, L"%ls", s ? s : L"error"); break;
         }
         free(s);
         if (wp != EVT_LEVEL && wp != EVT_PARTIAL) tray_update(0);
