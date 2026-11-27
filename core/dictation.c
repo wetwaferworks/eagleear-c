@@ -90,6 +90,21 @@ void pk_dict_push(pk_dict *d, const float *x, int k) {
                 int drop = d->n - d->preroll;
                 memmove(d->seg, d->seg + drop, sizeof(float) * d->preroll); d->n = d->preroll; d->last_dec_n = 0;
             }
+            /* Eagle Ear C: the pause and length checks used to run only in
+             * pk_dict_step, after a whole pushed chunk. When a decode made the
+             * caller fall behind, one chunk could hold "pause + new speech",
+             * the pause was never seen and two phrases merged. Checking at
+             * every 20 ms frame makes the cut points depend on the audio only.
+             * The cut end (last_speech_end + tail) does not depend on when the
+             * check runs, so real-time callers get the same phrases as before. */
+            if (d->speech && d->n - d->last_speech_end >= d->pause && d->n >= PK_SR * 8 / 10) {
+                int end = d->last_speech_end + d->tail; if (end > d->n) end = d->n;
+                dict_finalize(d, end, 0);
+            } else if (d->speech && d->n >= d->maxlen) {
+                int win = PK_SR / 10, lo = d->n - 5 * PK_SR, hi = d->n - PK_SR, cut = d->n - 2 * PK_SR; double best = 1e30;
+                for (int s = lo; s + win <= hi; s += win / 4) { double e = 0; for (int j = 0; j < win; j++) e += (double)d->seg[s + j] * d->seg[s + j]; if (e < best) { best = e; cut = s + win / 2; } }
+                dict_finalize(d, cut, 1);
+            }
         }
     }
 }
