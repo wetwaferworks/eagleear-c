@@ -27,8 +27,12 @@ void pk_dict_init(pk_dict *d, const pk_model *m, int threads, pk_dict_emit_fn e,
     d->maxlen = PK_SR * 12;       /* hard cap per segment (keeps partials < ~1 s) */
     d->preroll = PK_SR * 4 / 10;  /* keep 0.4 s before speech */
     d->tail = PK_SR * 3 / 10;     /* keep 0.3 s after speech */
-    const char *e1 = getenv("PARAKEET_HOP_MS"); if (e1) d->hop = atoi(e1) * PK_SR / 1000;
-    const char *e2 = getenv("PARAKEET_PAUSE_MS"); if (e2) d->pause = atoi(e2) * PK_SR / 1000;
+    /* Eagle Ear C: clamp the tuning variables. atoi("0") made a partial every
+     * 10 ms step; a huge value overflowed int (undefined behaviour). */
+    const char *e1 = getenv("PARAKEET_HOP_MS");
+    if (e1 && *e1) { long v = strtol(e1, NULL, 10); if (v < 100) v = 100; if (v > 10000) v = 10000; d->hop = (int)(v * PK_SR / 1000); }
+    const char *e2 = getenv("PARAKEET_PAUSE_MS");
+    if (e2 && *e2) { long v = strtol(e2, NULL, 10); if (v < 150) v = 150; if (v > 10000) v = 10000; d->pause = (int)(v * PK_SR / 1000); }
 }
 void pk_dict_reset(pk_dict *d) { d->speech_frames = 0; d->n = 0; d->last_dec_n = 0; d->speech = 0; d->last_speech_end = 0; free(d->partial); d->partial = NULL; d->fe = 0; d->fn = 0; }
 
