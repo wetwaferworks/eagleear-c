@@ -6,8 +6,9 @@
  *   eagle_ear_c.exe --mic [--seconds N]      live dictation in the console
  *   eagle_ear_c.exe --stdio                  line protocol for a GUI front end
  *   eagle_ear_c.exe --mic-test [N]           mic level test (no model needed)
- * Single main thread does all I/O and mic polling; the math pool is started
- * and joined around each decode (phase boundaries). No mutexes. */
+ * The main thread does all I/O and decoding; a capture thread (core pk_cap)
+ * fills a ring from the mic; the math pool is started and joined around each
+ * decode (phase boundaries). No mutexes. */
 #include "../core/pk.h"
 #include "../core/dictation.h"
 #include "../include/eagle_ear.h"
@@ -28,14 +29,7 @@ static void sleep_ms(int ms) { usleep(ms * 1000); }
 #endif
 
 static int g_threads = 0;
-static int default_threads(void) {
-#ifdef _WIN32
-    DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-#else
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-#endif
-    int t = (int)n; if (t > 8) t = 8; if (t < 1) t = 1; return t;
-}
+static int default_threads(void) { return pk_default_threads(); }   /* min(8, usable physical cores) */
 static char *run_transcribe(const pk_model *m, const float *x, int n, pk_timing *tm) {
     return pk_run_transcribe(m, g_threads, x, n, tm);
 }
@@ -93,12 +87,12 @@ static void out_line(const char *kind, const char *text) {
     fputc('\n', stdout); fflush(stdout);
 }
 static void emit_stdio(const char *kind, int segid, const char *text, void *u) {
-    (void)u; char head[64]; snprintf(head, sizeof head, "%s %d", kind, segid); out_line(head, text);
+    (void)u;
+    if (!strcmp(kind, "ERROR")) { out_line("ERR", text); return; }   /* Eagle Ear C: out of memory during a decode */
+    char head[64]; snprintf(head, sizeof head, "%s %d", kind, segid); out_line(head, text);
 }
 
-static void warm_pages(const pk_model *m) {
-    volatile unsigned s = 0; for (size_t i = 0; i < m->st.size; i += 4096) s += m->st.base[i]; (void)s;
-}
+static void warm_pages(const pk_model *m) { pk_prefetch(m->st.base, m->st.size); }
 
 static const char *find_model_dir(const char *arg, char *buf, int cap) {
     return ee_resolve_model_dir(arg, buf, cap);   /* --model, EAGLE_EAR_MODEL, PARAKEET_MODEL, eagle-ear-model.txt, models\ */
@@ -107,8 +101,9 @@ static const char *find_model_dir(const char *arg, char *buf, int cap) {
 /* ------------------------------------------------------------ modes */
 static int mode_stdio(pk_model *m) {
     dict d; dict_init(&d, m, emit_stdio, NULL);
-    char err[256]; pk_mic *mic = NULL; int rec = 0;
+    char err[512]; pk_cap *cap = NULL; int rec = 0; unsigned lost_told = 0;
     float *buf = malloc(sizeof(float) * PK_SR * 4);
+    if (!d.seg || !buf) { out_line("ERR", "out of memory"); pk_dict_free(&d); free(buf); return 3; }
     char line[4096]; double last_level = 0; int warned_zero = 0, nonzero = 0, zero_n = 0;
     pk_audio sim = { NULL, 0 }; int sim_pos = 0; double sim_t0 = 0;
     {   /* warm up: page in weights and run a short decode so the first click is fast */
@@ -125,15 +120,18 @@ static int mode_stdio(pk_model *m) {
             if (!strcmp(line, "QUIT")) break;
             else if (!strcmp(line, "PING")) out_line("PONG", NULL);
             else if (!strcmp(line, "START")) {
-                if (!mic && !(mic = pk_mic_open(err, sizeof err))) { out_line("ERR", err); continue; }
+                if (rec) { out_line("ERR", "already recording"); continue; }
+                if (!cap && !(cap = pk_cap_new(30, err, sizeof err))) { out_line("ERR", err); continue; }
                 dict_reset(&d);
-                if (pk_mic_start(mic)) { out_line("ERR", "mic start failed"); continue; }
-                rec = 1; warned_zero = 0; nonzero = 0; zero_n = 0; out_line("REC", pk_mic_describe(mic));
+                if (pk_cap_start(cap, err, sizeof err)) { out_line("ERR", err); continue; }
+                lost_told = 0;
+                rec = 1; warned_zero = 0; nonzero = 0; zero_n = 0; out_line("REC", err);
             } else if (!strcmp(line, "STOP") || !strcmp(line, "CANCEL")) {
                 if (rec == 2) { rec = 0; if (line[0] == 'S') dict_stop(&d); else dict_reset(&d); }
                 else if (rec) {
-                    int k = pk_mic_read(mic, buf, PK_SR * 4); if (k > 0 && line[0] == 'S') dict_push(&d, buf, k);
-                    pk_mic_stop(mic); rec = 0;
+                    pk_cap_stop(cap);   /* the capture thread drains the endpoint into the ring first */
+                    int k; while ((k = pk_cap_read(cap, buf, PK_SR * 4)) > 0) if (line[0] == 'S') dict_push(&d, buf, k);
+                    rec = 0;
                     if (line[0] == 'S') dict_stop(&d); else dict_reset(&d);
                 }
                 out_line("DONE", NULL);
@@ -143,8 +141,9 @@ static int mode_stdio(pk_model *m) {
                 dict_reset(&d); sim_pos = 0; sim_t0 = pk_now(); rec = 2; out_line("REC", "simulated mic (WAV replay)");
             } else if (!strncmp(line, "FILE ", 5)) {
                 pk_audio a; if (pk_wav_read(line + 5, &a)) { out_line("ERR", "cannot read wav"); continue; }
-                pk_timing tm; char *s = run_transcribe(m, a.x, a.n, &tm);
-                out_line("RESULT", s); free(s); free(a.x);
+                pk_timing tm; char *s = run_transcribe(m, a.x, a.n, &tm); free(a.x);
+                if (!s) { out_line("ERR", "out of memory"); continue; }
+                out_line("RESULT", s); free(s);
                 char st[160]; snprintf(st, sizeof st, "-1 audio=%.2f total=%.3f rtf=%.3f", tm.audio_s, tm.total_s, tm.total_s / (tm.audio_s + 1e-9)); out_line("STAT", st);
             } else out_line("ERR", "unknown command");
         }
@@ -161,12 +160,20 @@ static int mode_stdio(pk_model *m) {
             if (now - last_level > 0.08) { char lv[64]; float l = (d.level_db + 60) / 60; if (l < 0) l = 0; if (l > 1) l = 1; snprintf(lv, sizeof lv, "%.3f %d", l, d.speaking); out_line("LEVEL", lv); last_level = now; }
             sleep_ms(10);
         } else if (rec) {
-            int k = pk_mic_read(mic, buf, PK_SR * 4);
-            if (k > 0) {
+            /* Eagle Ear C: read everything the capture thread queued while the last
+             * decode ran (it used to sit in the 2 s WASAPI buffer and overflow) */
+            int k, got = 0;
+            while ((k = pk_cap_read(cap, buf, PK_SR * 4)) > 0) {
+                got = 1;
                 if (!warned_zero) { for (int i = 0; i < k; i++) if (buf[i] != 0.f) { nonzero = 1; break; } zero_n += k;
-                    if (!nonzero && zero_n > 2 * PK_SR) { char w[400]; snprintf(w, sizeof w, "mic sends pure digital silence: %s. If you are talking, check that device (NVIDIA Broadcast source/mute) or set PARAKEET_MIC to another mic", pk_mic_describe(mic)); out_line("WARN", w); warned_zero = 1; } }
-                dict_push(&d, buf, k); dict_step(&d);
+                    if (!nonzero && zero_n > 2 * PK_SR) { char w[700]; snprintf(w, sizeof w, "mic sends pure digital silence: %s. If you are talking, check that device (NVIDIA Broadcast source/mute) or set PARAKEET_MIC to another mic", err); out_line("WARN", w); warned_zero = 1; } }
+                dict_push(&d, buf, k);
             }
+            if (k < 0) {   /* device unplugged or disabled */
+                out_line("ERR", "the microphone was disconnected or disabled");
+                dict_stop(&d); rec = 0; out_line("DONE", NULL);
+            } else if (got) dict_step(&d);
+            if (rec) { unsigned lost = pk_cap_lost_audio(cap); if (lost > lost_told) { out_line("WARN", "some audio was lost (the decoder fell more than 30 s behind)"); lost_told = lost; } }
             double now = pk_now();
             if (now - last_level > 0.08) {
                 char lv[64]; float l = (d.level_db + 60) / 60; if (l < 0) l = 0; if (l > 1) l = 1;
@@ -175,7 +182,7 @@ static int mode_stdio(pk_model *m) {
             sleep_ms(10);
         } else sleep_ms(15);
     }
-    if (mic) { if (rec) pk_mic_stop(mic); pk_mic_close(mic); }
+    pk_cap_free(cap);
     free(buf);
     return 0;
 }
@@ -189,6 +196,7 @@ static int mode_stream_test(pk_model *m, const char *path) {
     pk_audio a; if (pk_wav_read(path, &a)) { fprintf(stderr, "cannot read %s\n", path); return 2; }
     warm_pages(m);
     dict d; dict_init(&d, m, emit_timed, NULL);
+    if (!d.seg) { fprintf(stderr, "out of memory\n"); free(a.x); return 3; }
     int chunk = PK_SR / 50, pos = 0; g_t0 = pk_now();
     while (pos < a.n) {
         double due = (double)pos / PK_SR;            /* audio time already delivered */
@@ -207,6 +215,7 @@ static void emit_console(const char *kind, int segid, const char *text, void *u)
     if (!strcmp(kind, "PARTIAL")) { fprintf(stderr, "\r\x1b[2K  ... %s", text); fflush(stderr); }
     else if (!strcmp(kind, "FINAL")) { fprintf(stderr, "\r\x1b[2K"); if (*text) { printf("%s\n", text); fflush(stdout); } }
     else if (!strcmp(kind, "STAT") && *timing) fprintf(stderr, "\r\x1b[2K  [%s]\n", text);
+    else if (!strcmp(kind, "ERROR")) fprintf(stderr, "\r\x1b[2K  error: %s\n", text);
 }
 /* ------------------------------------------------------------ console stop key (--mic)
  * Eagle Ear C fix. The NTSE loop stopped on the first poll_line() != 0, so
@@ -273,25 +282,36 @@ static int mode_enter_test(double seconds, int legacy) {
     return 0;
 }
 
+/* Eagle Ear C: the mic is read by a capture thread (pk_cap) into a 30 s ring.
+ * Reading it here between decodes lost audio whenever a decode outlasted the
+ * 2 s WASAPI buffer, and the dictation stitched the pieces together. */
 static int mode_mic(pk_model *m, double seconds, int timing) {
-    char err[256]; pk_mic *mic = pk_mic_open(err, sizeof err);
-    if (!mic) { fprintf(stderr, "mic: %s\n", err); return 2; }
-    fprintf(stderr, "mic: %s\nSpeak. Press Enter or Ctrl+C to stop.\n", pk_mic_describe(mic));
+    char msg[512]; pk_cap *cap = pk_cap_new(30, msg, sizeof msg);
+    if (!cap || pk_cap_open(cap, msg, sizeof msg)) { fprintf(stderr, "mic: %s\n", msg); pk_cap_free(cap); return 2; }
+    fprintf(stderr, "mic: %s\nSpeak. Press Enter or Ctrl+C to stop.\n", msg);
     warm_pages(m);
     dict d; dict_init(&d, m, emit_console, &timing);
     float *buf = malloc(sizeof(float) * PK_SR * 4);
+    if (!d.seg || !buf) { fprintf(stderr, "out of memory\n"); pk_dict_free(&d); free(buf); pk_cap_free(cap); return 3; }
     stop_key_init(0);   /* after warm-up: keys pressed before "Speak." are discarded */
-    pk_mic_start(mic);
-    double t0 = pk_now();
+    if (pk_cap_start(cap, msg, sizeof msg)) { fprintf(stderr, "mic: %s\n", msg); pk_dict_free(&d); free(buf); pk_cap_free(cap); return 2; }
+    double t0 = pk_now(); int rc = 0;
     for (;;) {
-        int k = pk_mic_read(mic, buf, PK_SR * 4);
-        if (k > 0) { dict_push(&d, buf, k); dict_step(&d); }
+        int k, got = 0;
+        while ((k = pk_cap_read(cap, buf, PK_SR * 4)) > 0) { dict_push(&d, buf, k); got = 1; }
+        if (k < 0) { fprintf(stderr, "\r\x1b[2Kmic: the microphone was disconnected or disabled\n"); rc = 2; break; }
+        if (got) dict_step(&d);
         if (seconds > 0 && pk_now() - t0 >= seconds) break;
         if (stop_key_pressed()) break;
         sleep_ms(10);
     }
-    pk_mic_stop(mic); dict_stop(&d); pk_mic_close(mic); free(buf);
-    return 0;
+    pk_cap_stop(cap);
+    { int k; while ((k = pk_cap_read(cap, buf, PK_SR * 4)) > 0) dict_push(&d, buf, k); }
+    dict_stop(&d);
+    unsigned lost = pk_cap_lost_audio(cap);
+    if (lost) fprintf(stderr, "note: audio was lost %u time(s) (the decoder fell far behind)\n", lost);
+    pk_cap_free(cap); pk_dict_free(&d); free(buf);
+    return rc;
 }
 static int g_save;
 static int mode_mic_test(double seconds) {
@@ -350,7 +370,7 @@ int main(int argc, char **argv) {
                    "  eagle_ear_c --mic-list            list microphones\n"
                    "  eagle_ear_c --version\n"
                    "model: --model DIR, else EAGLE_EAR_MODEL, PARAKEET_MODEL, eagle-ear-model.txt next to the exe, models\\parakeet-tdt-0.6b-v2\n"
-                   "threads: --threads N, else EAGLE_EAR_THREADS / PARAKEET_THREADS, else min(8, CPUs)\n"
+                   "threads: --threads N, else EAGLE_EAR_THREADS / PARAKEET_THREADS, else min(8, physical cores in use)\n"
                    "env: PARAKEET_MIC=<name part>, PARAKEET_HOP_MS, PARAKEET_PAUSE_MS, PARAKEET_MIC_ROLE=communications\n", ee_version_string());
             return 0;
         } else if (!strcmp(argv[i], "--version")) { printf("eagle_ear_c %s\n", ee_version_string()); return 0; }
@@ -363,18 +383,22 @@ int main(int argc, char **argv) {
     if (mictest) return mode_mic_test(secs > 0 ? secs : 5);
     char mbuf[1024]; const char *dir = find_model_dir(model_arg, mbuf, sizeof mbuf);
     pk_model m; double t0 = pk_now();
-    if (pk_model_load(&m, dir)) { if (stdio_mode) out_line("ERR", "model load failed"); fprintf(stderr, "cannot load model from %s\n", dir); return 2; }
+    int lrc = pk_model_load(&m, dir);
+    if (lrc == PK_ERR_NOMEM) { if (stdio_mode) out_line("ERR", "out of memory loading the model"); fprintf(stderr, "not enough memory to load the model from %s\n", dir); return 3; }
+    if (lrc) { if (stdio_mode) out_line("ERR", "model load failed"); fprintf(stderr, "cannot load model from %s\n", dir); return 2; }
     if (timing) fprintf(stderr, "model: %s  %d layers d%d heads %d ff %d %s vocab %d mel %d  (%.3fs)\n", dir, m.n_layers, m.d_model, m.n_heads, m.d_ff,
                         m.is_tdt == 1 ? "TDT" : m.is_tdt == 2 ? "CTC" : "RNNT", m.vocab, m.mel.nmel, pk_now() - t0);
     if (stdio_mode) return mode_stdio(&m);
     if (stream_file) return mode_stream_test(&m, stream_file);
     if (mic) return mode_mic(&m, secs, timing);
     if (!nf) { fprintf(stderr, "usage: parakeet-c file.wav | --mic | --stdio | --help\n"); return 1; }
+    int rc_all = 0;
     for (int i = 0; i < nf; i++) {
         pk_audio a; if (pk_wav_read(files[i], &a)) { fprintf(stderr, "cannot read %s (WAV PCM/float only)\n", files[i]); continue; }
         int reps = bench > 0 ? bench : 1;
         for (int r = 0; r < reps; r++) {
             pk_timing tm; char *s = run_transcribe(&m, a.x, a.n, &tm);
+            if (!s) { fprintf(stderr, "%s: out of memory\n", files[i]); rc_all = 3; break; }
             if (r == reps - 1) { printf("%s\n", s); fflush(stdout); }
             if (timing || bench) fprintf(stderr, "[%s] audio %.2fs  mel %.3f  enc %.3f  dec %.3f  total %.3fs  RTF %.3f  frames %d tokens %d threads %d\n",
                                          files[i], tm.audio_s, tm.mel_s, tm.enc_s, tm.dec_s, tm.total_s, tm.total_s / tm.audio_s, tm.frames, tm.tokens, g_threads);
@@ -383,5 +407,5 @@ int main(int argc, char **argv) {
         free(a.x);
     }
     pk_model_free(&m);
-    return 0;
+    return rc_all;
 }
