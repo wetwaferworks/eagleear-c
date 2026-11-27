@@ -211,13 +211,18 @@ int pk_st_open(pk_st *st, const char *path) {
     st->file_handle = (void *)(intptr_t)fd; st->size = sb.st_size;
 #endif
     st->base = base;
+    if (st->size < 8) return -2;   /* Eagle Ear C: check the size before reading the 8-byte header length */
     uint64_t hl; memcpy(&hl, base, 8);
-    if (st->size < 8 || hl > st->size - 8) return -2;
+    if (hl > st->size - 8) return -2;
     const char *p = (const char *)base + 8, *e = p + hl;
     const uint8_t *data0 = base + 8 + hl;
     int cap = 1024; st->t = calloc(cap, sizeof(pk_tensor));
+    if (!st->t) return -3;
+    /* Eagle Ear C: every *p below is guarded by p < e. A truncated or
+     * malformed JSON header used to read past it (past the mapping when
+     * the header ends the file) or spin forever on "shape":[x]. */
     p = skip_ws(p, e);
-    if (*p != '{') return -3;
+    if (p >= e || *p != '{') return -3;
     p++;
     for (;;) {
         p = skip_ws(p, e);
@@ -227,27 +232,39 @@ int pk_st_open(pk_st *st, const char *path) {
         if (!p) return -4;
         p = skip_ws(p, e);
         if (!strcmp(key, "__metadata__")) { p = skip_value(p, e); continue; }
-        if (st->n == cap) { cap *= 2; st->t = realloc(st->t, cap * sizeof(pk_tensor)); }
+        if (st->n == cap) {
+            if (cap > (1 << 20)) return -5;
+            pk_tensor *t2 = realloc(st->t, (size_t)cap * 2 * sizeof(pk_tensor)); if (!t2) return -5;
+            st->t = t2; cap *= 2;
+        }
         pk_tensor *t = &st->t[st->n]; memset(t, 0, sizeof *t);
         strncpy(t->name, key, sizeof t->name - 1);
-        if (*p != '{') return -5;
+        if (p >= e || *p != '{') return -5;
         p++;
         uint64_t off0 = 0, off1 = 0;
         for (;;) {
             p = skip_ws(p, e);
+            if (p >= e) return -6;
             if (*p == '}') { p++; break; }
             char f[32]; p = read_str(p, e, f, sizeof f); if (!p) return -6;
             p = skip_ws(p, e);
             if (!strcmp(f, "dtype")) {
-                char d[16]; p = read_str(p, e, d, sizeof d);
+                char d[16]; p = read_str(p, e, d, sizeof d); if (!p) return -6;
                 t->dtype = !strcmp(d, "F32") ? PK_F32 : !strcmp(d, "BF16") ? PK_BF16 : !strcmp(d, "F16") ? PK_F16 : !strcmp(d, "I64") ? PK_I64 : PK_OTHER;
             } else if (!strcmp(f, "shape") || !strcmp(f, "data_offsets")) {
                 int isshape = f[0] == 's'; int k = 0;
+                if (p >= e || *p != '[') return -6;
                 p++; /* [ */
                 for (;;) {
                     p = skip_ws(p, e);
+                    if (p >= e) return -6;
                     if (*p == ']') { p++; break; }
-                    uint64_t v = strtoull(p, (char **)&p, 10);
+                    if (*p < '0' || *p > '9') return -6;   /* strtoull would not move: endless loop */
+                    /* digits only up to e: strtoull itself stops at the first non-digit, and the
+                     * header is followed by tensor data or the end of the mapping, so bound it */
+                    const char *q = p; uint64_t v = 0;
+                    while (q < e && *q >= '0' && *q <= '9') { if (v > (UINT64_MAX - 9) / 10) return -6; v = v * 10 + (uint64_t)(*q - '0'); q++; }
+                    p = q;
                     if (isshape) { if (k < 4) t->shape[k] = (int64_t)v; k++; }
                     else { if (k == 0) off0 = v; else off1 = v; k++; }
                 }
