@@ -9,10 +9,11 @@ static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 
 float *pk_resample(const float *x, int n, int sr_in, int sr_out, int *n_out) {
-    if (sr_in == sr_out) { float *o = malloc(sizeof(float) * (n ? n : 1)); memcpy(o, x, sizeof(float) * n); *n_out = n; return o; }
+    if (sr_in == sr_out) { float *o = malloc(sizeof(float) * (n ? n : 1)); if (!o) { *n_out = 0; return NULL; } memcpy(o, x, sizeof(float) * n); *n_out = n; return o; }
     double ratio = (double)sr_out / sr_in;
     int no = (int)floor(n * ratio);
     float *o = malloc(sizeof(float) * (no ? no : 1));
+    if (!o) { *n_out = 0; return NULL; }   /* Eagle Ear C: callers check NULL */
     double cutoff = ratio < 1 ? ratio : 1.0;   /* normalized to input Nyquist */
     const int half = 32;                        /* taps each side (in output-scaled units) */
     double scale = cutoff;
@@ -56,7 +57,12 @@ int pk_wav_read(const char *path, pk_audio *out) {
         if (!memcmp(b + p, "fmt ", 4)) {
             if (cl < 16 || (int64_t)cl > room) { free(b); return -3; }   /* fmt chunk too short to read */
             fmt = rd16(b + p + 8); ch = rd16(b + p + 10); sr = (int)rd32(b + p + 12); bits = rd16(b + p + 22);
-            if (fmt == 0xFFFE && cl >= 40) fmt = rd16(b + p + 8 + 24);
+            /* Eagle Ear C: WAVE_FORMAT_EXTENSIBLE counts as PCM/float only with the
+             * standard KSDATAFORMAT_SUBTYPE tail, not any GUID that starts 01 00 / 03 00 */
+            if (fmt == 0xFFFE && cl >= 40) {
+                static const uint8_t tail[14] = { 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71 };
+                fmt = memcmp(b + p + 8 + 26, tail, 14) ? 0xFFFE : rd16(b + p + 8 + 24);
+            }
         } else if (!memcmp(b + p, "data", 4)) {
             data = b + p + 8; dlen = cl;
             if ((int64_t)dlen > room) dlen = (uint32_t)room;
@@ -75,6 +81,7 @@ int pk_wav_read(const char *path, pk_audio *out) {
     if (frames64 > INT32_MAX / 48) { free(b); return -4; }
     int frames = (int)frames64;
     float *mono = malloc(sizeof(float) * (frames ? frames : 1));
+    if (!mono) { free(b); return -1; }   /* Eagle Ear C */
     for (int i = 0; i < frames; i++) {
         double s = 0;
         for (int c = 0; c < ch; c++) {
@@ -91,11 +98,12 @@ int pk_wav_read(const char *path, pk_audio *out) {
             s += v;
         }
         mono[i] = (float)(s / ch);
+        if (!isfinite(mono[i])) mono[i] = 0.f;   /* Eagle Ear C: NaN/Inf float samples become silence (finite input unchanged) */
     }
     free(b);
     out->x = pk_resample(mono, frames, sr, PK_SR, &out->n);
     free(mono);
-    return 0;
+    return out->x ? 0 : -1;
 }
 
 int pk_wav_write16(const char *path, const float *x, int n) {
