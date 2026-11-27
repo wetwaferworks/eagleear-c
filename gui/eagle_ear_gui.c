@@ -111,6 +111,8 @@ typedef struct {
     int opacity;              /* percent */
     int pause_ms;             /* PARAKEET_PAUSE_MS for the dictation (core default 700) */
     int threads;              /* 0 = auto */
+    int partial_ms;           /* PARAKEET_HOP_MS: live text cadence (widget: 800) */
+    int clip_history;         /* 1 = auto-copies go into Win+V history too */
     int font_pt;
     wchar_t mic[256];         /* "" = Windows default */
     wchar_t model[MAX_PATH];  /* "" = lookup */
@@ -135,7 +137,10 @@ static void cfg_load(void) {
     c->topmost = ini_int(L"topmost", 1); c->show_on_hotkey = ini_int(L"show_on_hotkey", 1);
     c->clear_on_return = ini_int(L"clear_on_return", 1); c->paste_detect = ini_int(L"paste_detect", 1);
     c->live_partials = ini_int(L"live_partials", 1); c->opacity = ini_int(L"opacity", 97);
-    c->pause_ms = ini_int(L"pause_ms", 700); c->threads = ini_int(L"threads", 0); c->font_pt = ini_int(L"font_size", 11);
+    c->pause_ms = ini_int(L"pause_ms", 700); c->threads = ini_int(L"threads", 0);
+    c->partial_ms = ini_int(L"partial_ms", 800); c->clip_history = ini_int(L"clip_history", 0);
+    if (c->partial_ms < 200 || c->partial_ms > 5000) c->partial_ms = 800;
+    c->font_pt = ini_int(L"font_size", 11);
     GetPrivateProfileStringW(L"EagleEarC", L"mic", L"", c->mic, 256, g_cfg_path);
     GetPrivateProfileStringW(L"EagleEarC", L"model", L"", c->model, MAX_PATH, g_cfg_path);
     if (c->w < 420) c->w = 420;
@@ -151,7 +156,7 @@ static void cfg_save(void) {
     ini_put_int(L"altcaps", c->altcaps); ini_put_int(L"topmost", c->topmost); ini_put_int(L"show_on_hotkey", c->show_on_hotkey);
     ini_put_int(L"clear_on_return", c->clear_on_return); ini_put_int(L"paste_detect", c->paste_detect);
     ini_put_int(L"live_partials", c->live_partials); ini_put_int(L"opacity", c->opacity); ini_put_int(L"pause_ms", c->pause_ms);
-    ini_put_int(L"threads", c->threads); ini_put_int(L"font_size", c->font_pt);
+    ini_put_int(L"threads", c->threads); ini_put_int(L"partial_ms", c->partial_ms); ini_put_int(L"clip_history", c->clip_history); ini_put_int(L"font_size", c->font_pt);
     WritePrivateProfileStringW(L"EagleEarC", L"mic", c->mic, g_cfg_path);
     WritePrivateProfileStringW(L"EagleEarC", L"model", c->model, g_cfg_path);
 }
@@ -212,9 +217,74 @@ static void on_dict_event(const char *kind, int seg, const char *text, void *use
     else if (!strcmp(kind, "FINAL")) post_ev(EVT_FINAL, text);
 }
 
+/* ------------------------------------------------------------ capture thread
+ * Review fix: the engine thread used to read the microphone between decodes.
+ * A partial or final decode that took longer than the 2 s WASAPI buffer (we
+ * measured 7 s decodes on the loaded workstation) silently lost audio, and
+ * the dictation stitched the remaining pieces together. The capture thread
+ * owns the mic (opened on this thread, so its COM apartment is its own) and
+ * copies audio into a 30 s single-producer/single-consumer ring every 10 ms,
+ * whatever the engine is doing. Coordination is Interlocked + events only. */
+enum { CAP_NONE, CAP_START, CAP_STOP, CAP_CLOSE, CAP_QUIT };
+#define RING_N (16000 * 30)
+static float g_ring[RING_N];
+static volatile LONG64 g_ring_w, g_ring_r;    /* total samples written / read */
+static volatile LONG g_cap_req, g_cap_rc, g_cap_lost, g_cap_overflow;
+static HANDLE g_cap_wake, g_cap_ack, g_cap_thread;
+static char g_cap_msg[512];                    /* error or mic description, valid after the ack */
+
+static void ring_reset(void) { InterlockedExchange64(&g_ring_r, InterlockedCompareExchange64(&g_ring_w, 0, 0)); }
+static void ring_write(const float *x, int n) {   /* capture thread only */
+    LONG64 w = InterlockedCompareExchange64(&g_ring_w, 0, 0), r = InterlockedCompareExchange64(&g_ring_r, 0, 0);
+    LONG64 room = RING_N - (w - r);
+    if (n > room) { InterlockedIncrement(&g_cap_overflow); n = (int)room; }   /* engine 30 s behind: drop the newest */
+    for (int i = 0; i < n; i++) g_ring[(w + i) % RING_N] = x[i];
+    InterlockedExchange64(&g_ring_w, w + n);      /* full barrier: samples before index */
+}
+static int ring_read(float *dst, int cap) {        /* engine thread only */
+    LONG64 w = InterlockedCompareExchange64(&g_ring_w, 0, 0), r = InterlockedCompareExchange64(&g_ring_r, 0, 0);
+    int n = (int)(w - r < cap ? w - r : cap);
+    for (int i = 0; i < n; i++) dst[i] = g_ring[(r + i) % RING_N];
+    InterlockedExchange64(&g_ring_r, r + n);
+    return n;
+}
+static int cap_call(int req) {                     /* engine thread: blocking request to the capture thread */
+    InterlockedExchange(&g_cap_req, req); SetEvent(g_cap_wake);
+    WaitForSingleObject(g_cap_ack, INFINITE);
+    return (int)InterlockedCompareExchange(&g_cap_rc, 0, 0);
+}
+static DWORD WINAPI capture_main(LPVOID arg) {
+    (void)arg;
+    ee_mic *mic = NULL; int running = 0; float *tmp = malloc(sizeof(float) * 16000 * 4);
+    for (;;) {
+        int req = (int)InterlockedExchange(&g_cap_req, CAP_NONE);
+        if (req != CAP_NONE) {
+            LONG rc = 0;
+            if (req == CAP_START && !running) {
+                if (!mic) mic = ee_mic_open(g_cap_msg, sizeof g_cap_msg);
+                if (!mic) rc = -1;
+                else if (ee_mic_start(mic)) { snprintf(g_cap_msg, sizeof g_cap_msg, "microphone would not start"); ee_mic_close(mic); mic = NULL; rc = -1; }
+                else { running = 1; InterlockedExchange(&g_cap_lost, 0); InterlockedExchange(&g_cap_overflow, 0); snprintf(g_cap_msg, sizeof g_cap_msg, "%s", ee_mic_describe(mic)); }
+            } else if (req == CAP_STOP || req == CAP_CLOSE || req == CAP_QUIT) {
+                if (running) { int k; while ((k = ee_mic_read(mic, tmp, 16000 * 4)) > 0) ring_write(tmp, k); ee_mic_stop(mic); running = 0; }
+                if (req != CAP_STOP && mic) { ee_mic_close(mic); mic = NULL; }
+            }
+            InterlockedExchange(&g_cap_rc, rc);
+            SetEvent(g_cap_ack);
+            if (req == CAP_QUIT) { free(tmp); return 0; }
+        }
+        if (running) {
+            int k = ee_mic_read(mic, tmp, 16000 * 4);
+            if (k > 0) ring_write(tmp, k);
+            else if (k < 0) { ee_mic_stop(mic); running = 0; ee_mic_close(mic); mic = NULL; InterlockedExchange(&g_cap_lost, 1); SetEvent(g_wake); }
+        }
+        WaitForSingleObject(g_cap_wake, running ? 10 : INFINITE);
+    }
+}
+
 static DWORD WINAPI engine_main(LPVOID arg) {
     (void)arg;
-    ee_engine *e = NULL; ee_dictation *d = NULL; ee_mic *mic = NULL;
+    ee_engine *e = NULL; ee_dictation *d = NULL;
     int rec = 0, want_load = 1, want_start = 0, start_load_tried = 0, rebuild_dict = 0;
     wchar_t model_w[MAX_PATH]; wcscpy(model_w, g_cfg.model);
     const int cap = 16000 * 4; float *buf = malloc(sizeof(float) * cap);
@@ -251,8 +321,9 @@ static DWORD WINAPI engine_main(LPVOID arg) {
                 want_start = 0; start_load_tried = 0;
                 if (rec) {
                     int k;
-                    if (cm.cmd == CMD_STOP) while ((k = ee_mic_read(mic, buf, cap)) > 0) ee_dictation_push(d, buf, k);
-                    ee_mic_stop(mic); rec = 0;
+                    cap_call(CAP_STOP);   /* the capture thread drains the endpoint into the ring first */
+                    while ((k = ring_read(buf, cap)) > 0) if (cm.cmd == CMD_STOP) ee_dictation_push(d, buf, k);
+                    rec = 0;
                     if (cm.cmd == CMD_STOP) ee_dictation_stop(d); else ee_dictation_reset(d);
                 }
                 post_ev(EVT_DONE, NULL);
@@ -260,7 +331,7 @@ static DWORD WINAPI engine_main(LPVOID arg) {
                 break;
             case CMD_LOAD:
                 if (cm.s[0] || cm.arg) {   /* new model folder: drop the loaded one */
-                    if (rec) { ee_mic_stop(mic); rec = 0; post_ev(EVT_DONE, NULL); }
+                    if (rec) { cap_call(CAP_STOP); rec = 0; post_ev(EVT_DONE, NULL); }
                     if (d) { ee_dictation_free(d); d = NULL; }
                     if (e) { ee_close(e); e = NULL; }
                     wcscpy(model_w, cm.s);
@@ -268,15 +339,15 @@ static DWORD WINAPI engine_main(LPVOID arg) {
                 if (!e) want_load = 1;
                 break;
             case CMD_UNLOAD:
-                if (rec) { ee_mic_stop(mic); rec = 0; ee_dictation_reset(d); post_ev(EVT_DONE, NULL); }
+                if (rec) { cap_call(CAP_STOP); rec = 0; ee_dictation_reset(d); post_ev(EVT_DONE, NULL); }
                 if (d) { ee_dictation_free(d); d = NULL; }
                 if (e) { ee_close(e); e = NULL; logf_("model unloaded"); }
-                if (mic) { ee_mic_close(mic); mic = NULL; }
+                cap_call(CAP_CLOSE);
                 post_ev(EVT_UNLOADED, NULL);
                 break;
             case CMD_SETMIC: {
-                if (rec) { ee_mic_stop(mic); rec = 0; ee_dictation_stop(d); post_ev(EVT_DONE, NULL); }
-                if (mic) { ee_mic_close(mic); mic = NULL; }
+                if (rec) { int k; cap_call(CAP_STOP); while ((k = ring_read(buf, cap)) > 0) ee_dictation_push(d, buf, k); rec = 0; ee_dictation_stop(d); post_ev(EVT_DONE, NULL); }
+                cap_call(CAP_CLOSE);   /* the next start opens the newly chosen device (on the capture thread) */
                 char *u = w2u(cm.s); _putenv_s("PARAKEET_MIC", u); free(u);
                 break; }
             case CMD_SETPAUSE: {
@@ -284,8 +355,7 @@ static DWORD WINAPI engine_main(LPVOID arg) {
                 if (e && !rec) { ee_dictation_free(d); d = ee_dictation_new(e, on_dict_event, NULL); } else rebuild_dict = 1;
                 break; }
             case CMD_QUIT:
-                if (rec) ee_mic_stop(mic);
-                if (mic) ee_mic_close(mic);
+                cap_call(CAP_QUIT);
                 if (d) ee_dictation_free(d);
                 if (e) ee_close(e);
                 free(buf);
@@ -298,22 +368,23 @@ static DWORD WINAPI engine_main(LPVOID arg) {
                 want_start = 0; start_load_tried = 0;
             } else {
                 want_start = 0; start_load_tried = 0;
-                if (!mic) {
-                    mic = ee_mic_open(err, sizeof err);
-                    if (!mic) { logf_("mic: %s", err); post_ev(EVT_ERR, err); }
-                }
-                if (mic) {
-                    ee_dictation_reset(d);
-                    if (ee_mic_start(mic)) { post_ev(EVT_ERR, "microphone would not start"); ee_mic_close(mic); mic = NULL; post_ev(EVT_DONE, NULL); }
-                    else { rec = 1; rec_t0 = NOW(); heard = 0; post_ev(EVT_REC, ee_mic_describe(mic)); }
-                } else post_ev(EVT_DONE, NULL);
+                ee_dictation_reset(d);
+                ring_reset();
+                if (cap_call(CAP_START)) { logf_("mic: %s", g_cap_msg); post_ev(EVT_ERR, g_cap_msg); post_ev(EVT_DONE, NULL); }
+                else { rec = 1; rec_t0 = NOW(); heard = 0; post_ev(EVT_REC, g_cap_msg); }
             }
         }
         if (rec) {
-            int k = ee_mic_read(mic, buf, cap);
+            int k = ring_read(buf, cap);
             if (k > 0) {
                 for (int i = 0; i < k && !heard; i++) if (buf[i] != 0.f) heard = 1;
                 ee_dictation_push(d, buf, k); ee_dictation_step(d);
+            }
+            if (InterlockedCompareExchange(&g_cap_lost, 0, 0)) {   /* device unplugged or disabled */
+                while ((k = ring_read(buf, cap)) > 0) ee_dictation_push(d, buf, k);
+                ee_dictation_stop(d); rec = 0;
+                post_ev(EVT_ERR, "the microphone was disconnected or disabled"); post_ev(EVT_DONE, NULL);
+                continue;
             }
             double now = NOW();
             if (now - last_level >= 0.08) {
@@ -341,7 +412,8 @@ static int g_model = M_UNLOADED, g_rec, g_stopping, g_start_pending, g_hotkey_ok
 static float g_level; static int g_speaking;
 static wchar_t g_mic_desc[256], g_status_err[400], g_flash[64], g_model_info[300];
 static COLORREF g_flash_col;
-static int g_partial_len;      /* chars of grey partial at the end of the box */
+static int g_partial_len;      /* chars of the grey partial (0 = none) */
+static int g_partial_start = -1; static wchar_t g_partial_txt[4100];   /* where it is and what it says */
 static int g_prog;             /* >0 while the app itself edits the box */
 static int g_alt_k;            /* aLtCaPs running letter counter for this message */
 /* clear-on-return */
@@ -425,32 +497,59 @@ static void re_set_default_format(void) {
     SendMessageW(g_edit, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&cf);
     SendMessageW(g_edit, EM_SETCHARFORMAT, SCF_DEFAULT, (LPARAM)&cf);
 }
-/* replace [from, end) with text in colour; keeps the user's caret unless it was at the end */
-static void re_replace_tail(int from, const wchar_t *text, COLORREF col) {
+/* replace [from, to) with text in colour; keeps the user's caret unless it was at the end */
+static void re_replace(int from, int to, const wchar_t *text, COLORREF col) {
     g_prog++;
     CHARRANGE old; SendMessageW(g_edit, EM_EXGETSEL, 0, (LPARAM)&old);
-    int n = re_len(), at_end = old.cpMin >= n - g_partial_len;
+    int n = re_len(), at_end = old.cpMin >= n || (to == n && old.cpMin >= from);
     SendMessageW(g_edit, WM_SETREDRAW, FALSE, 0);
-    CHARRANGE cr = { from, n }; SendMessageW(g_edit, EM_EXSETSEL, 0, (LPARAM)&cr);
+    CHARRANGE cr = { from, to }; SendMessageW(g_edit, EM_EXSETSEL, 0, (LPARAM)&cr);
     CHARFORMAT2W cf; memset(&cf, 0, sizeof cf); cf.cbSize = sizeof cf; cf.dwMask = CFM_COLOR; cf.crTextColor = col;
     SendMessageW(g_edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
     SendMessageW(g_edit, EM_REPLACESEL, FALSE, (LPARAM)text);
     n = re_len();
     CHARRANGE cr2 = { n, n };
+    if (!at_end && old.cpMin >= to) {   /* the user's caret was after the replaced range: shift it */
+        int dlt = (int)wcslen(text) - (to - from); old.cpMin += dlt; old.cpMax += dlt;
+    }
     if (at_end) SendMessageW(g_edit, EM_EXSETSEL, 0, (LPARAM)&cr2); else SendMessageW(g_edit, EM_EXSETSEL, 0, (LPARAM)&old);
     SendMessageW(g_edit, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(g_edit, NULL, TRUE);
     if (at_end) SendMessageW(g_edit, WM_VSCROLL, SB_BOTTOM, 0);
     g_prog--;
 }
-static wchar_t *re_text(int drop_partial) {
-    int n = GetWindowTextLengthW(g_edit);
-    wchar_t *t = malloc(sizeof(wchar_t) * (n + 2)); GetWindowTextW(g_edit, t, n + 1);
-    if (drop_partial && g_partial_len) {
-        /* the partial never holds a line break, so it is the last g_partial_len chars in either form */
-        int m = (int)wcslen(t); t[m > g_partial_len ? m - g_partial_len : 0] = 0;
-    }
+/* the box text with one char per character position (paragraphs as \r) */
+static wchar_t *re_raw(int *len) {
+    int n = re_len();
+    wchar_t *t = malloc(sizeof(wchar_t) * (n + 1));
+    GETTEXTEX gt; memset(&gt, 0, sizeof gt); gt.cb = (DWORD)((n + 1) * sizeof(wchar_t)); gt.flags = GT_DEFAULT; gt.codepage = 1200;
+    int got = (int)SendMessageW(g_edit, EM_GETTEXTEX, (WPARAM)&gt, (LPARAM)t);
+    t[got < 0 ? 0 : got > n ? n : got] = 0; if (len) *len = (int)wcslen(t);
     return t;
+}
+/* Review fix: the partial used to be "the last g_partial_len chars", so text
+ * typed after it while listening was overwritten by the next partial. Now
+ * its position is tracked and re-found if the user edited around it. */
+static int partial_where(void) {
+    if (!g_partial_len) return -1;
+    int n; wchar_t *t = re_raw(&n); int at = -1;
+    if (g_partial_start >= 0 && g_partial_start + g_partial_len <= n && !wcsncmp(t + g_partial_start, g_partial_txt, g_partial_len)) at = g_partial_start;
+    else { for (wchar_t *p = t; (p = wcsstr(p, g_partial_txt)) != NULL; p++) at = (int)(p - t); }
+    free(t);
+    return at;
+}
+/* text for copying: the partial left out, line breaks as CRLF (the raw text has lone CRs) */
+static wchar_t *re_text(int drop_partial) {
+    int n; wchar_t *t = re_raw(&n);
+    int ps = drop_partial ? partial_where() : -1;
+    wchar_t *o = malloc(sizeof(wchar_t) * (2 * n + 1)); int w = 0;
+    for (int i = 0; i < n; i++) {
+        if (ps >= 0 && i >= ps && i < ps + g_partial_len) continue;
+        if (t[i] == L'\r') { o[w++] = L'\r'; if (i + 1 >= n || t[i + 1] != L'\n') o[w++] = L'\n'; }
+        else o[w++] = t[i];
+    }
+    o[w] = 0; free(t);
+    return o;
 }
 static wchar_t *trim_dup(const wchar_t *s) {
     while (*s && iswspace(*s)) s++;
@@ -465,13 +564,20 @@ static void flash(const wchar_t *msg, DWORD col) {
 }
 
 /* ------------------------------------------------------------ clipboard */
-static int clip_set(const wchar_t *t) {
+static int clip_set(const wchar_t *t, int auto_copy) {
     size_t n = wcslen(t);
     for (int tries = 0; tries < 5; tries++) {
         if (OpenClipboard(g_hwnd)) {
             EmptyClipboard();
             HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (n + 1) * sizeof(wchar_t)); int ok = 0;
             if (g) { wchar_t *p = GlobalLock(g); memcpy(p, t, (n + 1) * sizeof(wchar_t)); GlobalUnlock(g); ok = SetClipboardData(CF_UNICODETEXT, g) != NULL; if (!ok) GlobalFree(g); }
+            if (ok && auto_copy && !g_cfg.clip_history) {
+                /* Review fix: every phrase re-copies the growing message, which filled
+                 * Win+V history with near-duplicates. Documented opt-out format: */
+                static UINT fmt; if (!fmt) fmt = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+                HGLOBAL z = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD));
+                if (z) { *(DWORD *)GlobalLock(z) = 0; GlobalUnlock(z); if (!SetClipboardData(fmt, z)) GlobalFree(z); }
+            }
             CloseClipboard(); return ok;
         }
         Sleep(15);
@@ -482,8 +588,8 @@ static void paste_watch_update(void);
 static void copy_message(int user) {
     wchar_t *t = re_text(1), *s = trim_dup(t); free(t);
     if (!*s) { if (user) flash(L"Nothing to copy", C_MUTED); free(s); return; }
-    if (clip_set(s)) {
-        if (user) flash(L"Copied", C_GREEN); else flash(L"Copied", C_GREEN);
+    if (clip_set(s, !user)) {
+        flash(L"Copied", C_GREEN);
         g_copied = 1; g_pasted = 0; g_left = 0; g_edited = 0; g_fg_at_copy = GetForegroundWindow();
         g_cv_down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState('V') & 0x8000);
     } else flash(L"Not copied (clipboard busy)", C_AMBER);
@@ -496,7 +602,7 @@ static void clear_box(int keep_restore) {
     wchar_t *t = re_text(1), *s = trim_dup(t); free(t);
     if (keep_restore && *s) { free(g_restore); g_restore = s; g_restore_alt_k = g_alt_k; } else free(s);
     g_prog++; SetWindowTextW(g_edit, L""); re_set_default_format(); g_prog--;
-    g_partial_len = 0; g_alt_k = 0;
+    g_partial_len = 0; g_partial_start = -1; g_alt_k = 0;
     g_copied = g_left = g_pasted = g_edited = 0; paste_watch_update();
     InvalidateRect(g_edit, NULL, TRUE);
 }
@@ -506,7 +612,7 @@ static void restore_box(void) {
     if (*cur) { free(cur); flash(L"Clear the box first", C_MUTED); return; }
     free(cur);
     g_prog++; SetWindowTextW(g_edit, L""); re_set_default_format(); g_prog--;
-    g_partial_len = 0; re_replace_tail(0, g_restore, RGBX(C_FG)); g_alt_k = g_restore_alt_k;
+    g_partial_len = 0; g_partial_start = -1; re_replace(0, 0, g_restore, RGBX(C_FG)); g_alt_k = g_restore_alt_k;
     flash(L"Restored", C_ACCENT);
 }
 /* a new take: if the last message was copied and then used elsewhere, start fresh */
@@ -520,7 +626,9 @@ static void insert_text(const wchar_t *raw, int final) {
     if (!final && !g_cfg.live_partials) return;
     wchar_t styled[4096]; int k = g_alt_k;
     ee_style_text(raw, styled, 4096, g_cfg.punct_strip, g_cfg.leet, g_cfg.altcaps, &k);
-    int n = re_len(), base = n - g_partial_len;
+    int base = partial_where();
+    if (base < 0) { g_partial_len = 0; base = re_len(); }   /* none, or the user deleted it: append */
+    int to = base + g_partial_len;
     wchar_t buf[4100]; buf[0] = 0;
     if (*styled) {
         /* separator: a space after earlier text, unless it already ends in whitespace */
@@ -531,8 +639,9 @@ static void insert_text(const wchar_t *raw, int final) {
         }
         swprintf(buf, 4100, L"%ls%ls", need_sp ? L" " : L"", styled);
     }
-    re_replace_tail(base, buf, RGBX(final ? C_FG : C_DIM));
-    if (final) { g_partial_len = 0; g_alt_k = k; } else g_partial_len = (int)wcslen(buf);
+    re_replace(base, to, buf, RGBX(final ? C_FG : C_DIM));
+    if (final || !*buf) { g_partial_len = 0; g_partial_start = -1; if (final) g_alt_k = k; }
+    else { g_partial_len = (int)wcslen(buf); g_partial_start = base; wcscpy(g_partial_txt, buf); }
 }
 
 /* ------------------------------------------------------------ Ctrl+V watch (only while a copied message waits) */
@@ -1055,6 +1164,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ENDSESSION: if (wp) { save_placement(); tray_remove(); } return 0;
     case WM_DESTROY:
         save_placement();
+        ShowWindow(h, SW_HIDE);   /* Review: gone at once even if the engine needs seconds to finish */
         UnregisterHotKey(h, HK_MAIN);
         tray_remove();
         cmd_push(CMD_QUIT, 0, NULL);
@@ -1103,6 +1213,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cl, int show) {
     cfg_load();
     logf_("start %s", ee_version_string());
     { char b[32]; snprintf(b, sizeof b, "%d", g_cfg.pause_ms); _putenv_s("PARAKEET_PAUSE_MS", b); }
+    /* Review: partials re-decode the whole open phrase, so the cadence is the main
+     * CPU cost while talking. 0.8 s (the widget's value) halves it; finals and file
+     * transcripts are not affected. */
+    { char b[32]; snprintf(b, sizeof b, "%d", g_cfg.partial_ms); _putenv_s("PARAKEET_HOP_MS", b); }
     if (g_cfg.mic[0]) { char *u = w2u(g_cfg.mic); _putenv_s("PARAKEET_MIC", u); free(u); }
     GpStartupInput gi = { 1, NULL, FALSE, FALSE }; GdiplusStartup(&g_gdip, &gi, NULL);
     WM_TASKBARCREATED = RegisterWindowMessageW(L"TaskbarCreated");
@@ -1134,6 +1248,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cl, int show) {
 
     /* the engine loads the model in the background; the window and tray are up already */
     g_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_cap_wake = CreateEventW(NULL, FALSE, FALSE, NULL); g_cap_ack = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_cap_thread = CreateThread(NULL, 1 << 18, capture_main, NULL, 0, NULL);
+    SetThreadPriority(g_cap_thread, THREAD_PRIORITY_ABOVE_NORMAL);   /* tiny work every 10 ms; must not starve */
     g_engine_thread = CreateThread(NULL, 1 << 20, engine_main, NULL, 0, NULL);
     g_model = M_LOADING; SetTimer(hw, T_ANIM, 33, NULL);
     tray_update(0);
