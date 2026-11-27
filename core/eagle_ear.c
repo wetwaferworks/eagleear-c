@@ -126,3 +126,4 @@ int  ee_mic_read(ee_mic *m, float *dst, int cap) { return pk_mic_read((pk_mic *)
 void ee_mic_stop(ee_mic *m) { pk_mic_stop((pk_mic *)m); }
 void ee_mic_close(ee_mic *m) { pk_mic_close((pk_mic *)m); }
 const char *ee_mic_describe(ee_mic *m) { return pk_mic_describe((pk_mic *)m); }
+unsigned ee_mic_gaps(const ee_mic *m) { return pk_mic_gaps((const pk_mic *)m); }

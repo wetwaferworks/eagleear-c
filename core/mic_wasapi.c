@@ -35,6 +35,7 @@ struct pk_mic {
     /* streaming resampler state (native mono -> 16k) */
     float *hist; int hn, hcap; double tpos;
     char desc[256];
+    unsigned gaps;   /* Eagle Ear C: packets flagged DATA_DISCONTINUITY (audio lost: reads came too late) */
 };
 
 static void fill_fmt(WAVEFORMATEX *w, int rate, int ch) {
@@ -141,7 +142,7 @@ pk_mic *pk_mic_open(char *err, int errlen) {
     return m;
 }
 const char *pk_mic_describe(pk_mic *m) { return m->desc; }
-int pk_mic_start(pk_mic *m) { m->hn = 0; m->tpos = 0; return FAILED(IAudioClient_Start(m->ac)) ? -1 : 0; }
+int pk_mic_start(pk_mic *m) { m->hn = 0; m->tpos = 0; m->gaps = 0; return FAILED(IAudioClient_Start(m->ac)) ? -1 : 0; }
 void pk_mic_stop(pk_mic *m) { IAudioClient_Stop(m->ac); IAudioClient_Reset(m->ac); }
 
 /* windowed-sinc streaming resample of m->hist into dst */
@@ -168,10 +169,15 @@ static int resample_drain(pk_mic *m, float *dst, int cap) {
 }
 
 int pk_mic_read(pk_mic *m, float *dst, int cap) {
-    int n = 0; UINT32 pkt = 0;
-    while (SUCCEEDED(IAudioCaptureClient_GetNextPacketSize(m->cc, &pkt)) && pkt > 0) {
+    int n = 0; UINT32 pkt = 0; HRESULT hr = S_OK;
+    /* Eagle Ear C: stop at a full dst (the rest stays queued in WASAPI instead of
+     * being dropped), count lost-audio gaps, and report a removed or disabled
+     * device as -1 instead of returning 0 (silence) forever. */
+    while (n < cap && SUCCEEDED(hr = IAudioCaptureClient_GetNextPacketSize(m->cc, &pkt)) && pkt > 0) {
         BYTE *data; UINT32 frames; DWORD flags;
-        if (FAILED(IAudioCaptureClient_GetBuffer(m->cc, &data, &frames, &flags, NULL, NULL))) break;
+        if (!m->converting && pkt > (UINT32)(cap - n)) break;   /* would not fit: leave it for the next read */
+        if (FAILED(hr = IAudioCaptureClient_GetBuffer(m->cc, &data, &frames, &flags, NULL, NULL))) break;
+        if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) m->gaps++;
         const int ch = m->native_ch, silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
         for (UINT32 i = 0; i < frames; i++) {
             float s = 0;
@@ -183,13 +189,22 @@ int pk_mic_read(pk_mic *m, float *dst, int cap) {
             }
             s /= ch;
             if (!m->converting) { if (n < cap) dst[n++] = s; }
-            else { if (m->hn == m->hcap) { m->hcap *= 2; m->hist = realloc(m->hist, sizeof(float) * m->hcap); } m->hist[m->hn++] = s; }
+            else {
+                if (m->hn == m->hcap) {
+                    float *h2 = realloc(m->hist, sizeof(float) * m->hcap * 2);
+                    if (!h2) continue;   /* out of memory: drop the sample rather than crash */
+                    m->hist = h2; m->hcap *= 2;
+                }
+                m->hist[m->hn++] = s;
+            }
         }
         IAudioCaptureClient_ReleaseBuffer(m->cc, frames);
         if (m->converting) n += resample_drain(m, dst + n, cap - n);
     }
+    if (FAILED(hr) && n == 0) return -1;   /* AUDCLNT_E_DEVICE_INVALIDATED etc. */
     return n;
 }
+unsigned pk_mic_gaps(const pk_mic *m) { return m ? m->gaps : 0; }
 void pk_mic_close(pk_mic *m) {
     if (!m) return;
     if (m->cc) IAudioCaptureClient_Release(m->cc);
@@ -207,4 +222,5 @@ int pk_mic_read(pk_mic *m, float *d, int c) { (void)m; (void)d; (void)c; return 
 void pk_mic_stop(pk_mic *m) { (void)m; }
 void pk_mic_close(pk_mic *m) { (void)m; }
 const char *pk_mic_describe(pk_mic *m) { (void)m; return "none"; }
+unsigned pk_mic_gaps(const pk_mic *m) { (void)m; return 0; }
 #endif

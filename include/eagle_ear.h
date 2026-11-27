@@ -59,7 +59,8 @@ EE_API void ee_dictation_free(ee_dictation *d);
 /* WASAPI microphone (default endpoint, or PARAKEET_MIC=<part of name>). */
 EE_API ee_mic *ee_mic_open(char *err, int errlen);
 EE_API int  ee_mic_start(ee_mic *m);
-EE_API int  ee_mic_read(ee_mic *m, float *dst, int cap);   /* 16 kHz mono floats */
+EE_API int  ee_mic_read(ee_mic *m, float *dst, int cap);   /* 16 kHz mono floats; -1 = device removed or failed */
+EE_API unsigned ee_mic_gaps(const ee_mic *m);              /* times audio was lost since start (reads too late) */
 EE_API void ee_mic_stop(ee_mic *m);
 EE_API void ee_mic_close(ee_mic *m);
 EE_API const char *ee_mic_describe(ee_mic *m);

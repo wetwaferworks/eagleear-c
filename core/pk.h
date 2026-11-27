@@ -162,6 +162,7 @@ int     pk_mic_read(pk_mic *m, float *dst, int cap);
 void    pk_mic_stop(pk_mic *m);
 void    pk_mic_close(pk_mic *m);
 const char *pk_mic_describe(pk_mic *m);
+unsigned pk_mic_gaps(const pk_mic *m);   /* Eagle Ear C: lost-audio gaps since start */
 int     pk_mic_list(void);   /* prints active capture endpoints */
 
 #endif

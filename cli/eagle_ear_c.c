@@ -301,7 +301,7 @@ static int mode_mic_test(double seconds) {
     int cap = (int)(seconds * PK_SR) + PK_SR, n = 0; float *all = malloc(sizeof(float) * cap);
     pk_mic_start(mic); double t0 = pk_now(), next = 0.1; int from = 0; double peak_all = 0;
     while (pk_now() - t0 < seconds) {
-        int k = pk_mic_read(mic, all + n, cap - n); n += k;
+        int k = pk_mic_read(mic, all + n, cap - n); if (k > 0) n += k;   /* -1: device lost */
         if (pk_now() - t0 >= next && n > from) {
             double e = 0, pk = 0; for (int i = from; i < n; i++) { e += all[i] * all[i]; if (fabs(all[i]) > pk) pk = fabs(all[i]); }
             double db = 10 * log10(e / (n - from) + 1e-12); if (pk > peak_all) peak_all = pk;
