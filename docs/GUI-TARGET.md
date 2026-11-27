@@ -1,8 +1,9 @@
-# GUI feature target (on hold)
+# GUI feature target
 
-The GUI isn't built yet. JD is choosing the front end, and a native Win32 C GUI linking
-`eagle_ear_core.lib` is the leading option because it adds no download. This file lists
-what the current Eagle Ear widget does, so a native rewrite can match it. Sources, read
+The desktop app is a native Win32 C program, `gui\eagle_ear_gui.c`, built as
+`bin\EagleEar-C.exe` and linking `eagle_ear_core.lib`. What is built and what isn't is in
+**Implementation status** at the end; it has not been play-tested yet. This file lists
+what the current Eagle Ear widget does, so the native app can match it. Sources, read
 without changes: `C:\Users\jdwetwork\.aaa.www.inc\EagleEar` (`README.md`,
 `widget\eagle_ear.pyw`, `widget\eagle_core.py`, `docs\screenshots\`) and the older
 `R:\repos\ParakeetLive`.
@@ -72,9 +73,61 @@ without changes: `C:\Users\jdwetwork\.aaa.www.inc\EagleEar` (`README.md`,
 - **Errors:** messages for mic permission, wrong input, an engine that stopped, and
   "Transcription failed ... kept" (the audio is retried later).
 
-## What the C core already provides for it
+## Implementation status (2026-11-27, built and checked headless; not play-tested)
+
+Built:
+- No console window: `/SUBSYSTEM:WINDOWS`. The tray icon and the bar appear at once, and
+  the model loads on a background engine thread (`ee_open` + `ee_warm`). The tray icon and
+  status line show loading, then ready.
+- The bar: borderless, dark (the widget palette), always on top (re-applied on show),
+  rounded corners on Windows 11, layered opacity, resizable from the edges and the grip,
+  dragged by the frame or the mic button. Position and size are saved.
+- Mic button: anti-aliased (GDI+), red when ready, gray while the model isn't loaded, with
+  a pulsing ring that follows the input level while listening and an amber ring while
+  loading or finishing. Click to start/stop; holding it 0.4 s or more is push-to-talk.
+- Status line with a colored dot: Ready / Listening · mic name / Finishing / Loading /
+  errors (model not found, microphone, hotkey taken, no sound from the mic after 3 s).
+- Toggles: No punct, Leet, aLtCaPs (the widget's `style_text` rules, ported to C and
+  checked against them in `tests\test_gui_logic.c`). Buttons: copy, clear, settings,
+  minimize, close.
+- Global hotkey Ctrl+Alt+Space (RegisterHotKey). If the bar is hidden, it is shown
+  without taking focus (`show_on_hotkey`). If another app holds the hotkey, the status line
+  says so.
+- Live partials in gray, replaced by the final phrase at each pause. The pause is
+  0.3/0.5/0.7/1.0/1.5 s; the default is 0.7 s, the core default.
+- Auto-copy after each phrase and 0.4 s after typing stops, with a Copied / Not copied
+  flash.
+- Fresh message after pasting elsewhere. The Ctrl+V check (GetAsyncKeyState, 48 ms, no
+  hook) runs only while copied text is waiting. Ctrl+V while listening stops the take.
+  Restore last message and Ctrl+Z bring cleared text back.
+- Text box (RichEdit): editable, plain-text paste, right-click Cut / Copy / Paste /
+  Select all / Copy message / Clear / Restore. Esc, minimize and X hide to the tray.
+- Gear menu: Microphone (WASAPI list or Windows default), pause, opacity, auto-copy, fresh
+  message, Ctrl+V counts, show on hotkey, live text, always on top, load/unload model,
+  model folder, copy, clear, restore, open settings folder, open README, hotkey label,
+  About, hide, quit. There are no GPU or WSL items.
+- Tray: state icons (ready = the Eagle Ear C corner-badge icon, plus recording, loading and
+  not loaded). The tooltip names the state. Left-click shows or hides; right-click opens
+  Show/Hide, Start/Stop listening and the settings. The icon is re-added if Explorer
+  restarts.
+- Single instance (a named event): a second launch shows the running one. Also
+  `--cmd show|hide|toggle|record|quit` and `--tray`.
+- Config is in `%APPDATA%\EagleEarC\config.ini`; a log with no transcripts is
+  `eagle-ear-c.log`.
+
+Not built:
+- Saving training data (left out on purpose; the private data folder isn't touched).
+- GPU and WSL items (they don't apply to the CPU engine).
+- Start with Windows / pre-load at login, and unload when idle.
+- Dark-themed menus: the menus use the standard Windows style.
+- "Quit (stop model too)": there is one process, so Quit always frees the model.
+- Font size is only in config.ini (`font_size`), not in the menu.
+- Partials come at the core's 0.4 s hop, not the widget's 0.8 s.
+
+Not yet verified (needs JD's play-test): everything visual, the real microphone path in the
+app, hotkey and tray behavior, Win+D, multi-monitor and high-DPI placement.
+
+## What the C core provides for it
 `ee_mic_*` (WASAPI capture, device pick via `PARAKEET_MIC`), `ee_dictation_*` (PARTIAL and
 FINAL events, level meter), `ee_transcribe_*`, and `ee_warm` (pre-warm, so the first click
-is instant). The GUI side still needs: the window and its paint, the tray icon, the global
-hotkey (RegisterHotKey), the clipboard, config load/save, the Ctrl+V check, styling toggles,
-single-instance handling and training-data saving.
+is instant).

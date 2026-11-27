@@ -1,4 +1,4 @@
-# Verification, 2026-11-27 (first baseline)
+# Verification, 2026-11-27
 
 Machine: TheWorkstation, 12th Gen Intel Core i5-12450H (8 cores / 12 threads), Windows,
 CPU only (no GPU). Every run was BelowNormal priority and pinned to 4 logical CPUs (affinity
@@ -10,6 +10,40 @@ Toolchain: MSVC 14.51.36231 (Visual Studio 18 Build Tools), static CRT. Referenc
 `parakeet/` at `9f49681`, built here with MSYS2 UCRT64 gcc 16.2.0 using NTSE's own flags
 (`-O3 -march=native -mavx2 -mfma -std=c11 -static`). Elfie's NTSE build
 (`build\elfie\pk\parakeet-c.exe`) was cross-checked as well.
+
+## Second run, 2026-11-27 evening: desktop app and `--mic` fix
+
+Same machine, toolchain and conditions as below (BelowNormal, affinity 0xF00, CPU only,
+machine heavily loaded by other jobs). Nothing that opens a window was started: the
+desktop app was built and inspected but **not launched**, so it still needs JD's play-test.
+
+- **`--mic` stopped at once (cause and fix).** NTSE's `--mic` loop ended on the first
+  `poll_line() != 0`. That means a key already waiting in the console (read with
+  `_kbhit` + `fgets`, for example the Enter that started the program) or an input that
+  isn't a console and is at its end (EOF returns -1) stopped dictation before a word was
+  spoken, and nothing was printed. Fix, in `cli/eagle_ear_c.c` only (the core is
+  unchanged): the console input buffer is flushed when listening starts; only a fresh
+  Enter key-down, read as a raw key event, stops; end of input no longer stops; and
+  Ctrl+C, Ctrl+Break or closing the console finish the open phrase. `tests/console_harness.c`
+  runs the stop logic (`--enter-test`, with no microphone or model) in a hidden console:
+  5/5 PASS. With a stale Enter, the old logic stopped at 0.00 s and the new logic kept
+  listening (3.02 s). A fresh Enter 1 s later stopped it at 0.99 s. With a closed input
+  pipe, the old logic stopped at 0.00 s and the new logic kept listening (3.01 s).
+- **Desktop app `EagleEar-C.exe`:** subsystem 2 (Windows GUI), so there's no console
+  window. Imports: `KERNEL32`, `ole32`, `USER32`, `GDI32`, `SHELL32`, `gdiplus`, `dwmapi`,
+  `UxTheme`, all part of Windows. No CRT or redistributable DLLs.
+- `eagle_ear_gui_tests.exe`: 42/0. These are the No punct / Leet / aLtCaPs cases, with the
+  expected strings produced by the widget's Python rules.
+- Unit tests: 51/0 without the model and 56/0 with it. The output is line-for-line
+  identical to NTSE's gcc build (which is also 56/0).
+- Byte-identity at 4 threads: 6/6 inputs identical, covering both model samples, the 8 kHz
+  8-bit, 44.1 kHz stereo 24-bit, quiet padded and 77 s inputs. Transcript SHAs are
+  unchanged from the first run. The numdump probe is bit-identical (audio, mel, encoder,
+  tokens, frame stamps).
+- ABI test: the same SHA as the CLI (`BB81C7FC...D18DD9A`). Dictation on silence gives 0
+  events. stdio smoke: PASS.
+- The core library and every binary built from it alone (`eagle_ear.dll`, the tests,
+  `ee_numdump.exe`) have the same SHA-256 as in the first run.
 
 ## Imports (dumpbin /dependents)
 | Binary | Imports |
@@ -87,13 +121,16 @@ stores member timestamps. That doesn't affect the binaries.
 ## Binaries verified (bin\, /Brepro, MSVC 14.51.36231)
 | File | SHA-256 |
 |---|---|
-| `eagle_ear_c.exe` (with the Eagle Ear C icon and version resource) | `B5B210F590A4472D1DFC252763817C1A8CFBB43F43D11764FA934E21BB44125B` |
+| `EagleEar-C.exe` (desktop app, 633,344 bytes) | `9A4B6576BE884FC55E1F0E1A06573DF13C6DCA38B16625FFB210571D51FEC45D` |
+| `eagle_ear_c.exe` (with the `--mic` fix) | `8B1C90D6B1420AA2DEFF1926B71C0AE4391975F1B299B4943B60C75B577F1062` |
 | `eagle_ear.dll` | `D686F507A88C3D08C02426C053C0C1DC0BBDCF63381376C0FCE22EBA8E4ADAE6` |
 | `eagle_ear_tests.exe` | `7C348E284F67988030441F65F930AE68B5160E2BF98087C357409FD4F600D7D7` |
 | `eagle_ear_abi_test.exe` | `AA4F484CCBC30A8A6EE4009474F8A1D69D543B16DE5F6DE5F70498F740F006E7` |
+| `eagle_ear_gui_tests.exe` | `49BE9B6A1768C688D312E87A029403D8E02DF13214CBF6218DA5AD4963F792A9` |
+| `eagle_ear_console_harness.exe` | `E2B1772C30799321C8BF615CF9750F6E559F35D37A8EA25DF8BF367670C8B563` |
 | `ee_numdump.exe` | `DE2A8609C3B8C610AFF9CF68A903A5307329719E8C7A1E469A5CC36F0EDF6984` |
 
-The full 16-run and bit-level comparison ran on the build just before the icon resource
-was added (`eagle_ear_c.exe` `30756C5F...8688E49`, same sources apart from `.rc`). The icon
-build was then re-checked: unit tests, the ABI test, and the 8-input byte-identity run at
-4 threads.
+The first run's `eagle_ear_c.exe` (before the `--mic` fix) was
+`B5B210F590A4472D1DFC252763817C1A8CFBB43F43D11764FA934E21BB44125B`. The full 16-run and
+bit-level comparison in the first run used the build just before the icon resource was
+added (`30756C5F...8688E49`).

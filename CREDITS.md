@@ -10,11 +10,16 @@ and commit messages) or from the Eagle Ear brand notes.
 - **JD (Jaydee Wetwork), Wet Wafer Works: idea, executive direction and shape.** Eagle Ear
   as a native Windows application with no Windows-runtime or Linux-layer dependencies, the
   extraction of Parakeet C from NTSE into its own application, and the name Eagle Ear C.
+  The desktop app's shape: no console window, a tray icon and the dictation bar.
 - **Training & Evaluation agent:** extraction from NTSE, the standalone MSVC static-CRT
   build, the core-library/CLI split and public C ABI (`include/eagle_ear.h`,
   `core/eagle_ear.c`, `core/dictation.c`), the DLL, the tests and test tooling ported to
   native (`tests/abi_smoke.c`, `tests/stdio_smoke.ps1`, `tools/ee_numdump.c`,
-  `tools/compare-ntse.ps1`), and the byte-identity verification against NTSE.
+  `tools/compare-ntse.ps1`), and the byte-identity verification against NTSE. Also the
+  native desktop app (`gui/`), its headless tests, and the `--mic` stop-key fix
+  (`tests/console_harness.c`).
+- The desktop app follows the layout, palette and behavior of the Eagle Ear widget
+  (Wet Wafer Works `EagleEar` repository), which was read without changes.
 
 ## The speech core: NTSE `parakeet-c` (copied at 9f49681)
 

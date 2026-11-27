@@ -47,5 +47,16 @@ if exist bin\eagle_ear_dll.exp del bin\eagle_ear_dll.exp
 cl %CF% /c tests\abi_smoke.c /Foobj\ || exit /b 1
 link %LF% /SUBSYSTEM:CONSOLE /OUT:bin\eagle_ear_abi_test.exe obj\abi_smoke.obj bin\eagle_ear_dll.lib %SYSLIBS% || exit /b 1
 
+rem 6) desktop app: no console window, tray icon + dictation bar (Windows subsystem)
+cl %CF% /c gui\eagle_ear_gui.c gui\ee_style.c /Foobj\ || exit /b 1
+rc /nologo /i gui /fo obj\eagle_ear_gui.res gui\eagle_ear_gui.rc || exit /b 1
+link %LF% /SUBSYSTEM:WINDOWS /MANIFEST:NO /OUT:bin\EagleEar-C.exe obj\eagle_ear_gui.obj obj\ee_style.obj obj\eagle_ear_gui.res bin\eagle_ear_core.lib %SYSLIBS% user32.lib gdi32.lib shell32.lib gdiplus.lib dwmapi.lib uxtheme.lib || exit /b 1
+
+rem 7) headless tests for the app logic and the --mic stop key (never open a window)
+cl %CF% /c tests\test_gui_logic.c /Foobj\ || exit /b 1
+link %LF% /SUBSYSTEM:CONSOLE /OUT:bin\eagle_ear_gui_tests.exe obj\test_gui_logic.obj obj\ee_style.obj kernel32.lib user32.lib || exit /b 1
+cl %CF% /c tests\console_harness.c /Foobj\ || exit /b 1
+link %LF% /SUBSYSTEM:CONSOLE /OUT:bin\eagle_ear_console_harness.exe obj\console_harness.obj kernel32.lib user32.lib || exit /b 1
+
 if not "%KEEP_OBJ%"=="1" rmdir /s /q obj
-echo built bin\eagle_ear_c.exe, bin\eagle_ear_tests.exe, bin\ee_numdump.exe, bin\eagle_ear.dll, bin\eagle_ear_abi_test.exe, bin\eagle_ear_core.lib
+echo built bin\EagleEar-C.exe, bin\eagle_ear_c.exe, bin\eagle_ear_tests.exe, bin\ee_numdump.exe, bin\eagle_ear.dll, bin\eagle_ear_abi_test.exe, bin\eagle_ear_gui_tests.exe, bin\eagle_ear_console_harness.exe, bin\eagle_ear_core.lib

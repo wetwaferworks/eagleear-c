@@ -208,20 +208,86 @@ static void emit_console(const char *kind, int segid, const char *text, void *u)
     else if (!strcmp(kind, "FINAL")) { fprintf(stderr, "\r\x1b[2K"); if (*text) { printf("%s\n", text); fflush(stdout); } }
     else if (!strcmp(kind, "STAT") && *timing) fprintf(stderr, "\r\x1b[2K  [%s]\n", text);
 }
+/* ------------------------------------------------------------ console stop key (--mic)
+ * Eagle Ear C fix. The NTSE loop stopped on the first poll_line() != 0, so
+ * (a) any key-down already waiting in the console buffer (for example the
+ * Enter that launched the program), read through _kbhit + fgets, and
+ * (b) an input that is not an interactive console (NUL, a closed or empty
+ * pipe: fgets returns EOF = -1) both ended dictation at once, before a word
+ * was spoken. Now: the console buffer is flushed when recording starts, only
+ * a fresh Enter key-down stops (read as raw key events), end of input no
+ * longer stops, and Ctrl+C / Ctrl+Break / closing the console finalize the
+ * open phrase instead of killing the process. */
+static volatile LONG g_stop_req;
+static int g_stop_mode;   /* 1 console keys, 2 lines on a pipe/file, 0 no input */
+static int g_stop_legacy; /* --enter-test --legacy: the old NTSE behaviour, for the regression test */
+#ifdef _WIN32
+static HANDLE g_conin;
+static BOOL WINAPI on_console_ctrl(DWORD type) {
+    (void)type; InterlockedExchange(&g_stop_req, 1); return TRUE;   /* finalize, then exit normally */
+}
+#endif
+static void stop_key_init(int legacy) {
+    g_stop_legacy = legacy; g_stop_req = 0;
+    if (legacy) return;
+#ifdef _WIN32
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE); DWORD mode;
+    if (h && h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode)) { g_conin = h; FlushConsoleInputBuffer(h); g_stop_mode = 1; }
+    else g_stop_mode = (h && h != INVALID_HANDLE_VALUE && GetFileType(h) == FILE_TYPE_PIPE) ? 2 : 0;
+    SetConsoleCtrlHandler(on_console_ctrl, TRUE);
+#else
+    g_stop_mode = 2;
+#endif
+}
+static int stop_key_pressed(void) {
+    char line[256];
+    if (g_stop_legacy) return poll_line(line, sizeof line) != 0;
+    if (g_stop_req) return 1;
+#ifdef _WIN32
+    if (g_stop_mode == 1) {
+        DWORD n = 0;
+        while (GetNumberOfConsoleInputEvents(g_conin, &n) && n) {
+            INPUT_RECORD r; DWORD got = 0;
+            if (!ReadConsoleInputW(g_conin, &r, 1, &got) || !got) return 0;
+            if (r.EventType == KEY_EVENT && r.Event.KeyEvent.bKeyDown && r.Event.KeyEvent.wVirtualKeyCode == VK_RETURN) return 1;
+        }
+        return 0;
+    }
+#endif
+    if (g_stop_mode == 2) {
+        int r = poll_line(line, sizeof line);
+        if (r < 0) { g_stop_mode = 0; return 0; }   /* end of input: keep listening (Ctrl+C or --seconds stop) */
+        return r > 0;
+    }
+    return 0;
+}
+/* --enter-test SECS [--legacy]: the --mic stop logic without mic or model (regression test) */
+static int mode_enter_test(double seconds, int legacy) {
+    stop_key_init(legacy);
+    double t0 = pk_now();
+    while (pk_now() - t0 < seconds) {
+        if (stop_key_pressed()) { printf("STOPPED after %.2fs (%s)\n", pk_now() - t0, legacy ? "legacy" : "fixed"); fflush(stdout); return 0; }
+        sleep_ms(10);
+    }
+    printf("NO-STOP after %.2fs (%s)\n", pk_now() - t0, legacy ? "legacy" : "fixed"); fflush(stdout);
+    return 0;
+}
+
 static int mode_mic(pk_model *m, double seconds, int timing) {
     char err[256]; pk_mic *mic = pk_mic_open(err, sizeof err);
     if (!mic) { fprintf(stderr, "mic: %s\n", err); return 2; }
-    fprintf(stderr, "mic: %s\nSpeak. Press Enter to stop.\n", pk_mic_describe(mic));
+    fprintf(stderr, "mic: %s\nSpeak. Press Enter or Ctrl+C to stop.\n", pk_mic_describe(mic));
     warm_pages(m);
     dict d; dict_init(&d, m, emit_console, &timing);
     float *buf = malloc(sizeof(float) * PK_SR * 4);
+    stop_key_init(0);   /* after warm-up: keys pressed before "Speak." are discarded */
     pk_mic_start(mic);
-    double t0 = pk_now(); char line[256];
+    double t0 = pk_now();
     for (;;) {
         int k = pk_mic_read(mic, buf, PK_SR * 4);
         if (k > 0) { dict_push(&d, buf, k); dict_step(&d); }
         if (seconds > 0 && pk_now() - t0 >= seconds) break;
-        if (poll_line(line, sizeof line) != 0) break;
+        if (stop_key_pressed()) break;
         sleep_ms(10);
     }
     pk_mic_stop(mic); dict_stop(&d); pk_mic_close(mic); free(buf);
@@ -259,7 +325,7 @@ int main(int argc, char **argv) {
     if (GetConsoleMode(ho, &mode)) SetConsoleMode(ho, mode | 0x0004);
 #endif
     const char *model_arg = NULL; int stdio_mode = 0, mic = 0, mictest = 0, timing = 0, bench = 0; double secs = 0; const char *stream_file = NULL;
-    const char *files[64]; int nf = 0;
+    const char *files[64]; int nf = 0; double enter_test = 0; int legacy = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--model") && i + 1 < argc) model_arg = argv[++i];
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) g_threads = atoi(argv[++i]);
@@ -272,10 +338,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--mic-list")) return pk_mic_list() ? 2 : 0;
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--stream-test") && i + 1 < argc) stream_file = argv[++i];
+        else if (!strcmp(argv[i], "--enter-test") && i + 1 < argc) enter_test = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--legacy")) legacy = 1;
         else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             printf("eagle_ear_c %s: native C speech-to-text for NVIDIA Parakeet TDT/CTC models\n"
                    "  eagle_ear_c [--model DIR] [--threads N] [--timing] [--bench N] file.wav ...\n"
-                   "  eagle_ear_c --mic [--seconds N]   live dictation, partials on stderr, finals on stdout\n"
+                   "  eagle_ear_c --mic [--seconds N]   live dictation, partials on stderr, finals on stdout; Enter or Ctrl+C stops\n"
                    "  eagle_ear_c --stdio               GUI protocol (START/STOP/CANCEL/FILE path/SIMFILE path/PING/QUIT)\n"
                    "  eagle_ear_c --mic-test [N] [--save] mic level test (--save writes mic-test.wav)\n"
                    "  eagle_ear_c --stream-test f.wav   replay a WAV through the live dictation path in real time\n"
@@ -291,6 +359,7 @@ int main(int argc, char **argv) {
     if (g_threads <= 0 && getenv("EAGLE_EAR_THREADS")) g_threads = atoi(getenv("EAGLE_EAR_THREADS"));
     if (g_threads <= 0 && getenv("PARAKEET_THREADS")) g_threads = atoi(getenv("PARAKEET_THREADS"));
     if (g_threads <= 0) g_threads = default_threads();
+    if (enter_test > 0) return mode_enter_test(enter_test, legacy);
     if (mictest) return mode_mic_test(secs > 0 ? secs : 5);
     char mbuf[1024]; const char *dir = find_model_dir(model_arg, mbuf, sizeof mbuf);
     pk_model m; double t0 = pk_now();

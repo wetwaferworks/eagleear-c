@@ -3,15 +3,18 @@
 Native Windows speech-to-text in pure C. Eagle Ear C runs NVIDIA **Parakeet TDT 0.6B v2**
 on the CPU and needs no Python, WSL, MSYS2, MinGW, Visual C++ redistributable or other
 download. The executables are built with MSVC against the **static** C runtime (`/MT`),
-so they import only Windows system DLLs (`KERNEL32.dll`, plus `ole32.dll` for the WASAPI
-microphone).
+so they import only Windows system DLLs: `KERNEL32.dll` and `ole32.dll` (WASAPI microphone)
+for the console app, plus `USER32`, `GDI32`, `SHELL32`, `gdiplus`, `dwmapi` and `UxTheme`
+for the desktop app.
 
 The speech core is the pure-C Parakeet runtime `parakeet-c` from NanoTensor Stream Engine
 (NTSE), copied out at commit `9f49681`. Its transcripts are byte-identical to NTSE's build
 (see [docs/VERIFICATION.md](docs/VERIFICATION.md)).
 
-Status: the backend (core library, console app, DLL and tests) is done. The GUI front end
-is on hold until JD decides on it. The feature target is in [docs/GUI-TARGET.md](docs/GUI-TARGET.md).
+Status: the backend (core library, console app, DLL and tests) is done. The desktop app
+`EagleEar-C.exe` (tray icon plus a small dictation bar, no console window) is built and
+passes its headless checks, but it has **not been play-tested yet**. What it does and
+doesn't do is listed in [docs/GUI-TARGET.md](docs/GUI-TARGET.md).
 
 Credits are in [CREDITS.md](CREDITS.md). License: MIT (code). The model weights are not in
 this repository and keep their own license (CC-BY-4.0).
@@ -25,9 +28,13 @@ core\                   the speech core, a static library (eagle_ear_core.lib)
   dictation.c/.h        streaming dictation (rolling segment + VAD), moved out of main.c
   eagle_ear.c           the public ABI over the core
 cli\eagle_ear_c.c       thin console front end (file, --mic, --stdio GUI protocol)
+gui\eagle_ear_gui.c     the desktop app (EagleEar-C.exe): tray, dictation bar, hotkey
+gui\ee_style.c          No punct / Leet / aLtCaPs text styling
 tests\test_units.c      NTSE's 51 unit tests (+5 with a model folder)
 tests\abi_smoke.c       public ABI through eagle_ear.dll
 tests\stdio_smoke.ps1   --stdio protocol check (hidden process, no microphone)
+tests\test_gui_logic.c  styling checked against the Eagle Ear widget's rules (no window)
+tests\console_harness.c the --mic stop key (stale Enter, closed input), run hidden
 tools\ee_numdump.c      bit-level probe: hashes of audio, mel, encoder output, tokens
 tools\compare-ntse.ps1  transcript byte-identity check against an NTSE parakeet-c build
 assets\                 Eagle Ear v7 brand art and state icons (for the GUI)
@@ -46,10 +53,11 @@ Outputs in `bin\` (ignored by git):
 
 | File | What |
 |---|---|
+| `EagleEar-C.exe` | the desktop app: tray icon and dictation bar (Windows subsystem, no console) |
 | `eagle_ear_c.exe` | the console app |
 | `eagle_ear_core.lib` | static core library; a native GUI links this |
 | `eagle_ear.dll` + `eagle_ear_dll.lib` | the same core as a DLL with the C ABI in `include\eagle_ear.h` |
-| `eagle_ear_tests.exe`, `eagle_ear_abi_test.exe`, `ee_numdump.exe` | tests and test tooling |
+| `eagle_ear_tests.exe`, `eagle_ear_abi_test.exe`, `eagle_ear_gui_tests.exe`, `eagle_ear_console_harness.exe`, `ee_numdump.exe` | tests and test tooling |
 
 Flags: `/std:c17 /experimental:c11atomics /O2 /Oi /Gy /GS /arch:AVX2 /fp:precise /MT /utf-8 /Brepro`,
 linked with `/OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT /DEBUG:NONE`. Intermediates (`obj\`)
@@ -73,10 +81,33 @@ On TheWorkstation, the model is at `D:\models\parakeet-tdt-0.6b-v2`.
 
 ## Run
 
+### Desktop app
+
+Start `bin\EagleEar-C.exe` (the desktop shortcut points at it). No console window opens.
+The tray icon and the dictation bar appear at once while the model loads in the
+background (the tray icon and status line show loading, then ready). Click the mic or
+press **Ctrl+Alt+Space** in any app to talk; click again (or press the hotkey) to stop.
+Holding the mic button is push-to-talk. Each phrase is appended when you pause and copied
+to the clipboard. Esc, minimize or X hide the bar to the tray; quit from the tray or gear
+menu.
+
+```
+EagleEar-C.exe                  start (or show the running one)
+EagleEar-C.exe --tray           start hidden in the tray
+EagleEar-C.exe --cmd show|hide|toggle|record|quit   control the running instance
+```
+
+Settings live in `%APPDATA%\EagleEarC\config.ini`, and a short log (start-up, model
+load, errors, never transcripts) is in `eagle-ear-c.log` in the same folder. The model
+folder comes from the gear menu (Model folder...), else the lookup below, else
+`D:\models\parakeet-tdt-0.6b-v2`.
+
+### Console app
+
 ```
 eagle_ear_c.exe --model D:\models\parakeet-tdt-0.6b-v2 clip.wav           transcript on stdout
 eagle_ear_c.exe --timing --threads 4 a.wav b.wav                           per-file timing on stderr
-eagle_ear_c.exe --mic                       console dictation: partials on stderr, finals on stdout, Enter stops
+eagle_ear_c.exe --mic                       console dictation: partials on stderr, finals on stdout; Enter or Ctrl+C stops
 eagle_ear_c.exe --mic-list                  microphones (* = Windows default)
 eagle_ear_c.exe --mic-test 5 [--save]       level meter (no model needed)
 eagle_ear_c.exe --stream-test clip.wav      replay a WAV through the live path in real time
@@ -86,6 +117,9 @@ eagle_ear_c.exe --version | --help
 
 Input: WAV PCM 8/16/24/32-bit or float, any sample rate, any channel count (resampled to
 16 kHz mono inside). For other formats, convert to WAV first.
+
+In `--mic`, only an Enter pressed after "Speak." stops (keys already waiting are discarded),
+end of input no longer stops it, and Ctrl+C finishes the open phrase before exiting.
 
 Threads: `--threads N`, else `EAGLE_EAR_THREADS` or `PARAKEET_THREADS`, else min(8, CPUs). Dictation
 tuning: `PARAKEET_HOP_MS`, `PARAKEET_PAUSE_MS`, `PARAKEET_MIC=<part of device name>`,
@@ -119,11 +153,13 @@ before the call returns.
 bin\eagle_ear_tests.exe                                   51 unit tests (no weights)
 bin\eagle_ear_tests.exe D:\models\parakeet-tdt-0.6b-v2    56 (adds checkpoint fb/window/dims/vocab)
 bin\eagle_ear_abi_test.exe <model> 4 a.wav b.wav          DLL ABI, prints transcripts like the CLI
+bin\eagle_ear_gui_tests.exe                               desktop-app text styling (no window)
+bin\eagle_ear_console_harness.exe bin\eagle_ear_c.exe     --mic stop key; run it hidden (CreateNoWindow)
 powershell -File tests\stdio_smoke.ps1 -Model <model> -Wav <wav> -Expect <ref.txt>
 powershell -File tools\compare-ntse.ps1 -Ref <ntse parakeet-c.exe> -Model <model> -Wav <wavs> -Threads 1,4 -OutDir <dir>
 ```
 
-The results of the first verification run are in [docs/VERIFICATION.md](docs/VERIFICATION.md).
+The verification results are in [docs/VERIFICATION.md](docs/VERIFICATION.md).
 
 ## Keeping in step with NTSE
 
