@@ -488,8 +488,12 @@ int pk_decode_greedy(const pk_model *m, const float *enc, int Te, int **tok_out,
     const int J = m->joint_hidden, NO = m->j_out.N;
     float *f = pk_alloc(sizeof(float) * (size_t)Te * J);
     lin(f, enc, &m->j_enc, Te);
-    static lstm_state st, st2;
-    memset(&st, 0, sizeof st);
+    /* Eagle Ear C: was `static` (32 KB of process-wide state), so two
+     * transcriptions on two threads corrupted each other. Same values, so
+     * transcripts are unchanged. */
+    lstm_state *sp = pk_alloc(2 * sizeof(lstm_state));   /* zeroed */
+#define st (sp[0])
+#define st2 (sp[1])
     float g[PK_MAX_PRED], gp[PK_MAX_PRED], hsum[PK_MAX_PRED], *logits = pk_alloc(sizeof(float) * NO);
     int have_g = 0, last = blank;
     const int max_symbols = 10;
@@ -517,7 +521,9 @@ int pk_decode_greedy(const pk_model *m, const float *enc, int Te, int **tok_out,
         }
         if (need && symbols >= max_symbols) t += 1;
     }
-    pk_free(f); pk_free(logits);
+    pk_free(f); pk_free(logits); pk_free(sp);
+#undef st
+#undef st2
     *tok_out = tok; *ts_out = ts; return n;
 }
 
