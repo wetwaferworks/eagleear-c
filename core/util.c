@@ -123,13 +123,19 @@ void pk_pool_start(int nthreads) {
     P.nworkers = nthreads - 1;
     atomic_store(&P.quit, 0);
     atomic_store(&P.gen, 0);
+    /* Eagle Ear C: count only workers that started. A failed CreateThread used to
+     * leave a NULL handle to join and a worker that never checks out, so
+     * pk_parallel_for waited forever. Fewer workers give the same bits. */
+    int made = 0;
     for (int i = 0; i < P.nworkers; i++) {
 #ifdef _WIN32
-        P.th[i] = CreateThread(NULL, 0, worker_main, NULL, 0, NULL);
+        P.th[made] = CreateThread(NULL, 0, worker_main, NULL, 0, NULL);
+        if (P.th[made]) made++;
 #else
-        pthread_create(&P.th[i], NULL, worker_main, NULL);
+        if (!pthread_create(&P.th[made], NULL, worker_main, NULL)) made++;
 #endif
     }
+    P.nworkers = made;
 }
 void pk_pool_stop(void) {
     atomic_store_explicit(&P.quit, 1, memory_order_release);

@@ -27,6 +27,12 @@ typedef struct { double audio_s, mel_s, enc_s, dec_s, total_s; int frames, token
 
 /* "1.0 (core: NTSE parakeet-c 9f49681)" */
 EE_API const char *ee_version_string(void);
+/* Threading: the core keeps process-wide state (its worker pool and the
+ * tokenizer's piece types), so a process may have one engine, and only one
+ * thread at a time may call ee_transcribe_* / ee_warm / ee_dictation_step /
+ * ee_dictation_stop. The microphone functions may run on another thread.
+ * Every function accepts NULL handles and then does nothing (or returns
+ * NULL / 0 / -1). */
 
 /* Model folder lookup: explicit arg, then EAGLE_EAR_MODEL, PARAKEET_MODEL,
  * then the first line of eagle-ear-model.txt next to the executable, then

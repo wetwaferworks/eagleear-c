@@ -80,6 +80,7 @@ void ee_close(ee_engine *e) { if (!e) return; pk_model_free(&e->m); free(e); }
 int ee_threads(const ee_engine *e) { return e ? e->threads : 0; }
 const char *ee_model_info(const ee_engine *e) { return e ? e->info : ""; }
 void ee_warm(ee_engine *e) {
+    if (!e) return;
     volatile unsigned s = 0; for (size_t i = 0; i < e->m.st.size; i += 4096) s += e->m.st.base[i]; (void)s;
     float *z = calloc(EE_SAMPLE_RATE, sizeof(float)); pk_timing tm;
     if (z) { free(pk_run_transcribe(&e->m, e->threads, z, EE_SAMPLE_RATE, &tm)); free(z); }
@@ -90,9 +91,11 @@ static void copy_tm(ee_timing *o, const pk_timing *t) {
     o->frames = t->frames; o->tokens = t->tokens;
 }
 char *ee_transcribe_pcm(ee_engine *e, const float *x, int n, ee_timing *tm) {
+    if (!e || (!x && n > 0) || n < 0) return NULL;
     pk_timing t; char *s = pk_run_transcribe(&e->m, e->threads, x, n, &t); copy_tm(tm, &t); return s;
 }
 char *ee_transcribe_wav(ee_engine *e, const char *path, ee_timing *tm, int *rc) {
+    if (!e || !path) { if (rc) *rc = -1; return NULL; }
     pk_audio a; int r = pk_wav_read(path, &a);
     if (rc) *rc = r;
     if (r) return NULL;
@@ -104,16 +107,18 @@ static void dict_tramp(const char *kind, int seg, const char *text, void *u) {
     ee_dictation *d = u; if (d->fn) d->fn(kind, seg, text, d->user);
 }
 ee_dictation *ee_dictation_new(ee_engine *e, ee_event_fn fn, void *user) {
+    if (!e) return NULL;
     ee_dictation *d = calloc(1, sizeof *d); if (!d) return NULL;
     d->fn = fn; d->user = user; pk_dict_init(&d->d, &e->m, e->threads, dict_tramp, d);
     if (!d->d.seg) { free(d); return NULL; }
     return d;
 }
-void ee_dictation_push(ee_dictation *d, const float *x, int n) { pk_dict_push(&d->d, x, n); }
-void ee_dictation_step(ee_dictation *d) { pk_dict_step(&d->d); }
-void ee_dictation_stop(ee_dictation *d) { pk_dict_stop(&d->d); }
-void ee_dictation_reset(ee_dictation *d) { pk_dict_reset(&d->d); }
+void ee_dictation_push(ee_dictation *d, const float *x, int n) { if (d && x && n > 0) pk_dict_push(&d->d, x, n); }
+void ee_dictation_step(ee_dictation *d) { if (d) pk_dict_step(&d->d); }
+void ee_dictation_stop(ee_dictation *d) { if (d) pk_dict_stop(&d->d); }
+void ee_dictation_reset(ee_dictation *d) { if (d) pk_dict_reset(&d->d); }
 void ee_dictation_level(const ee_dictation *d, float *level01, int *speaking) {
+    if (!d) { if (level01) *level01 = 0; if (speaking) *speaking = 0; return; }
     float l = (d->d.level_db + 60) / 60; if (l < 0) l = 0; if (l > 1) l = 1;
     if (level01) *level01 = l;
     if (speaking) *speaking = d->d.speaking;
@@ -121,9 +126,9 @@ void ee_dictation_level(const ee_dictation *d, float *level01, int *speaking) {
 void ee_dictation_free(ee_dictation *d) { if (!d) return; pk_dict_free(&d->d); free(d); }
 
 ee_mic *ee_mic_open(char *err, int errlen) { return (ee_mic *)pk_mic_open(err, errlen); }
-int  ee_mic_start(ee_mic *m) { return pk_mic_start((pk_mic *)m); }
-int  ee_mic_read(ee_mic *m, float *dst, int cap) { return pk_mic_read((pk_mic *)m, dst, cap); }
-void ee_mic_stop(ee_mic *m) { pk_mic_stop((pk_mic *)m); }
-void ee_mic_close(ee_mic *m) { pk_mic_close((pk_mic *)m); }
-const char *ee_mic_describe(ee_mic *m) { return pk_mic_describe((pk_mic *)m); }
+int  ee_mic_start(ee_mic *m) { return m ? pk_mic_start((pk_mic *)m) : -1; }
+int  ee_mic_read(ee_mic *m, float *dst, int cap) { return m && dst && cap > 0 ? pk_mic_read((pk_mic *)m, dst, cap) : (m ? 0 : -1); }
+void ee_mic_stop(ee_mic *m) { if (m) pk_mic_stop((pk_mic *)m); }
+void ee_mic_close(ee_mic *m) { pk_mic_close((pk_mic *)m); }   /* NULL-safe already */
+const char *ee_mic_describe(ee_mic *m) { return m ? pk_mic_describe((pk_mic *)m) : ""; }
 unsigned ee_mic_gaps(const ee_mic *m) { return pk_mic_gaps((const pk_mic *)m); }
