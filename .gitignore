@@ -13,5 +13,14 @@ eagle-ear-model.txt
 # model weights never go in git
 *.safetensors
 *.nemo
-# agent working notes (not part of the project)
+# agent working notes, reviews in progress and patch drafts (not part of the project)
 STATE.md
+*.patch
+# local audio, logs and settings (may hold speech or machine paths)
+*.wav
+*.log
+config.ini
+# other weight formats
+*.onnx
+*.pt
+*.ckpt

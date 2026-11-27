@@ -4,7 +4,7 @@ Starts eagle_ear_c.exe --stdio hidden at BelowNormal, waits for READY, sends
 PING, FILE <wav> (checks RESULT against -Expect when given), SIMFILE <wav>
 (replays the WAV through the live dictation path in real time) then STOP,
 and QUIT. Prints the protocol transcript minus LEVEL lines.
-  .\tests\stdio_smoke.ps1 -Model D:\models\parakeet-tdt-0.6b-v2 -Wav <wav> [-Expect <ref.txt>] [-Threads 4]
+  .\tests\stdio_smoke.ps1 -Model models\parakeet-tdt-0.6b-v2 -Wav <wav> [-Expect <ref.txt>] [-Threads 4]
 #>
 param(
   [string]$Exe = "$PSScriptRoot\..\bin\eagle_ear_c.exe",

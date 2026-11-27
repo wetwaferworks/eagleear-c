@@ -77,7 +77,8 @@ Eagle Ear C looks for the model folder in this order:
 3. the first line of `eagle-ear-model.txt` next to the exe (machine-local, ignored by git)
 4. `models\parakeet-tdt-0.6b-v2` under the current folder
 
-On TheWorkstation, the model is at `D:\models\parakeet-tdt-0.6b-v2`.
+To use a model kept elsewhere without setting a variable, put its folder path on the first
+line of `bin\eagle-ear-model.txt`.
 
 ## Run
 
@@ -99,13 +100,13 @@ EagleEar-C.exe --cmd show|hide|toggle|record|quit   control the running instance
 
 Settings live in `%APPDATA%\EagleEarC\config.ini`, and a short log (start-up, model
 load, errors, never transcripts) is in `eagle-ear-c.log` in the same folder. The model
-folder comes from the gear menu (Model folder...), else the lookup below, else
-`D:\models\parakeet-tdt-0.6b-v2`.
+folder comes from the gear menu (Model folder...), else the lookup above. If memory runs
+out during a decode, the status line says so and dictation goes on with the next phrase.
 
 ### Console app
 
 ```
-eagle_ear_c.exe --model D:\models\parakeet-tdt-0.6b-v2 clip.wav           transcript on stdout
+eagle_ear_c.exe --model models\parakeet-tdt-0.6b-v2 clip.wav              transcript on stdout
 eagle_ear_c.exe --timing --threads 4 a.wav b.wav                           per-file timing on stderr
 eagle_ear_c.exe --mic                       console dictation: partials on stderr, finals on stdout; Enter or Ctrl+C stops
 eagle_ear_c.exe --mic-list                  microphones (* = Windows default)
@@ -121,7 +122,7 @@ Input: WAV PCM 8/16/24/32-bit or float, any sample rate, any channel count (resa
 In `--mic`, only an Enter pressed after "Speak." stops (keys already waiting are discarded),
 end of input no longer stops it, and Ctrl+C finishes the open phrase before exiting.
 
-Threads: `--threads N`, else `EAGLE_EAR_THREADS` or `PARAKEET_THREADS`, else min(8, CPUs). Dictation
+Threads: `--threads N`, else `EAGLE_EAR_THREADS` or `PARAKEET_THREADS`, else min(8, physical cores the process may use). Dictation
 tuning: `PARAKEET_HOP_MS`, `PARAKEET_PAUSE_MS`, `PARAKEET_MIC=<part of device name>`,
 `PARAKEET_MIC_ROLE=communications`.
 
@@ -142,7 +143,7 @@ char *text = ee_transcribe_wav(e, "clip.wav", &tm, &rc);
 ```
 
 Dictation: `ee_dictation_new(e, on_event, user)`, then `ee_mic_read` -> `ee_dictation_push` ->
-`ee_dictation_step` from one thread (events: `PARTIAL`, `FINAL`, `STAT`), and
+`ee_dictation_step` from one thread (events: `PARTIAL`, `FINAL`, `STAT`, `ERROR`), and
 `ee_dictation_level` for a level meter. Strings returned by the library are freed with `ee_free`.
 Call the library from one thread. The math pool lives only inside a call and is joined
 before the call returns.
@@ -150,8 +151,8 @@ before the call returns.
 ## Tests
 
 ```
-bin\eagle_ear_tests.exe                                   51 unit tests (no weights)
-bin\eagle_ear_tests.exe D:\models\parakeet-tdt-0.6b-v2    56 (adds checkpoint fb/window/dims/vocab)
+bin\eagle_ear_tests.exe                                   62 unit tests (no weights): NTSE's 51 + 11 Eagle Ear C
+bin\eagle_ear_tests.exe <model>                           68 (adds checkpoint fb/window/dims/vocab and a reload)
 bin\eagle_ear_abi_test.exe <model> 4 a.wav b.wav          DLL ABI, prints transcripts like the CLI
 bin\eagle_ear_gui_tests.exe                               desktop-app text styling (no window)
 bin\eagle_ear_console_harness.exe bin\eagle_ear_c.exe     --mic stop key; run it hidden (CreateNoWindow)
@@ -163,8 +164,10 @@ The verification results are in [docs/VERIFICATION.md](docs/VERIFICATION.md).
 
 ## Keeping in step with NTSE
 
-`core\` keeps NTSE's files as they are, apart from three marked MSVC changes: the AVX2
-guard in `gemm.c` (MSVC never defines `__FMA__`), the WASAPI COM ids in `mic_wasapi.c`
-(MSVC's `uuid.lib` doesn't define them), and the include path in `tests\test_units.c`.
-`dictation.c` is NTSE's `main.c` dictation code, moved into the library. To pick up a later
-NTSE fix, diff `core\` against NTSE's `parakeet\src\`.
+`core\` started as NTSE's files with three marked MSVC changes: the AVX2 guard in `gemm.c`
+(MSVC never defines `__FMA__`), the WASAPI COM ids in `mic_wasapi.c` (MSVC's `uuid.lib`
+doesn't define them), and the include path in `tests\test_units.c`. `dictation.c` is NTSE's
+`main.c` dictation code, moved into the library. Since then the Eagle Ear C code review
+fixes (see [docs/CODE-REVIEW.md](docs/CODE-REVIEW.md)) are marked `Eagle Ear C:` in
+comments; none of them changes a transcript of a file. To pick up a later NTSE fix, diff
+`core\` against NTSE's `parakeet\src\`.

@@ -17,7 +17,8 @@ and commit messages) or from the Eagle Ear brand notes.
   native (`tests/abi_smoke.c`, `tests/stdio_smoke.ps1`, `tools/ee_numdump.c`,
   `tools/compare-ntse.ps1`), and the byte-identity verification against NTSE. Also the
   native desktop app (`gui/`), its headless tests, and the `--mic` stop-key fix
-  (`tests/console_harness.c`).
+  (`tests/console_harness.c`). Also the 2026-11-27 code review and its fixes
+  (`docs/CODE-REVIEW.md`), done at JD's direction.
 - The desktop app follows the layout, palette and behavior of the Eagle Ear widget
   (Wet Wafer Works `EagleEar` repository), which was read without changes.
 

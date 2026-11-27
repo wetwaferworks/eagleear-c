@@ -5,8 +5,8 @@ captures stdout as raw bytes, and compares SHA256 per file. With -NumDump
 it also compares mel / encoder / token hashes from the two numdump probes.
 Writes only hashes to the summary; transcripts stay in -OutDir.
 
-  .\tools\compare-ntse.ps1 -Ref ..\_work\ref\parakeet-c.exe -Model D:\models\parakeet-tdt-0.6b-v2 `
-      -Wav (Get-ChildItem D:\models\parakeet-tdt-0.6b-v2\samples\*.wav) -Threads 1,4 -OutDir ..\_work\cmp
+  .\tools\compare-ntse.ps1 -Ref ..\_work\ref\parakeet-c.exe -Model models\parakeet-tdt-0.6b-v2 `
+      -Wav (Get-ChildItem models\parakeet-tdt-0.6b-v2\samples\*.wav) -Threads 1,4 -OutDir ..\_work\cmp
 #>
 param(
   [Parameter(Mandatory)] [string]$Ref,

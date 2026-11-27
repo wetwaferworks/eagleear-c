@@ -1,6 +1,6 @@
 # Verification, 2026-11-27
 
-Machine: TheWorkstation, 12th Gen Intel Core i5-12450H (8 cores / 12 threads), Windows,
+Machine: the development workstation, 12th Gen Intel Core i5-12450H (8 cores / 12 threads), Windows,
 CPU only (no GPU). Every run was BelowNormal priority and pinned to 4 logical CPUs (affinity
 0xF00, the E-cores). Other BelowNormal jobs held the machine at 90-100 % CPU throughout,
 so the **timings below are contention-bound and not a clean speed baseline**. Correctness
@@ -8,8 +8,8 @@ results don't depend on load.
 
 Toolchain: MSVC 14.51.36231 (Visual Studio 18 Build Tools), static CRT. Reference: NTSE
 `parakeet/` at `9f49681`, built here with MSYS2 UCRT64 gcc 16.2.0 using NTSE's own flags
-(`-O3 -march=native -mavx2 -mfma -std=c11 -static`). Elfie's NTSE build
-(`build\elfie\pk\parakeet-c.exe`) was cross-checked as well.
+(`-O3 -march=native -mavx2 -mfma -std=c11 -static`). Elfie's NTSE build was
+cross-checked as well.
 
 ## Second run, 2026-11-27 evening: desktop app and `--mic` fix
 

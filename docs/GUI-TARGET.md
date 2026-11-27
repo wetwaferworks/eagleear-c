@@ -4,9 +4,9 @@ The desktop app is a native Win32 C program, `gui\eagle_ear_gui.c`, built as
 `bin\EagleEar-C.exe` and linking `eagle_ear_core.lib`. What is built and what isn't is in
 **Implementation status** at the end; it has not been play-tested yet. This file lists
 what the current Eagle Ear widget does, so the native app can match it. Sources, read
-without changes: `C:\Users\jdwetwork\.aaa.www.inc\EagleEar` (`README.md`,
+without changes: the Wet Wafer Works `EagleEar` repository (`README.md`,
 `widget\eagle_ear.pyw`, `widget\eagle_core.py`, `docs\screenshots\`) and the older
-`R:\repos\ParakeetLive`.
+ParakeetLive prototype.
 
 ## Layout (from docs\screenshots)
 - A borderless, always-on-top tool window, about 800x165 at 100% scale, with a dark
