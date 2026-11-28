@@ -42,8 +42,15 @@ typedef pk_dict dict;
 
 /* ------------------------------------------------------------ stdin polling (single thread) */
 static char g_in[8192]; static int g_inn;
+static int g_bom_checked;
 static int poll_line(char *out, int cap) {
     for (;;) {
+        /* Eagle Ear C: a .NET or PowerShell client may start its stdin with a
+         * UTF-8 BOM; it made the first command (usually PING) unknown */
+        if (!g_bom_checked && g_inn >= 3) {
+            g_bom_checked = 1;
+            if ((unsigned char)g_in[0] == 0xEF && (unsigned char)g_in[1] == 0xBB && (unsigned char)g_in[2] == 0xBF) { memmove(g_in, g_in + 3, g_inn - 3); g_inn -= 3; }
+        }
         for (int i = 0; i < g_inn; i++) if (g_in[i] == '\n') {
             int l = i; if (l && g_in[l - 1] == '\r') l--;
             if (l >= cap) l = cap - 1;

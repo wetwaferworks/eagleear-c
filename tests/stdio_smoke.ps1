@@ -34,14 +34,16 @@ function Wait-For([string]$prefix) {
   }
   Write-Output "TIMEOUT waiting for $prefix"; $script:fails++; return $null
 }
-function Send([string]$c) { Write-Output ('{0,7:N2}s -> {1}' -f $t0.Elapsed.TotalSeconds, $c); $p.StandardInput.WriteLine($c); $p.StandardInput.Flush() }
+# raw UTF-8 without a BOM (Windows PowerShell's StandardInput may add one)
+function Send([string]$c) { Write-Output ('{0,7:N2}s -> {1}' -f $t0.Elapsed.TotalSeconds, $c); $b = (New-Object Text.UTF8Encoding $false).GetBytes($c + "`n"); $p.StandardInput.BaseStream.Write($b, 0, $b.Length); $p.StandardInput.BaseStream.Flush() }
 Wait-For 'READY' | Out-Host
 Send 'PING' | Out-Host; Wait-For 'PONG' | Out-Host
 Send "FILE $Wav" | Out-Host
 $res = Wait-For 'RESULT'; $res | Out-Host; Wait-For 'STAT' | Out-Host
 if ($Expect) {
   $want = ([IO.File]::ReadAllText((Resolve-Path -LiteralPath $Expect).Path)).Trim()
-  $got = if ($res) { $res.Substring(7).Trim() } else { '' }
+  $last = @($res)[-1]   # Wait-For also echoes the line it read
+  $got = if ($last -and $last.StartsWith('RESULT')) { $last.Substring(7).Trim() } else { '' }
   if ($got -ceq $want) { Write-Output 'PASS FILE result equals the reference text' } else { Write-Output "FAIL FILE result differs from the reference`n  want: $want`n  got:  $got"; $fails++ }
 }
 Send "SIMFILE $Wav" | Out-Host; Wait-For 'REC' | Out-Host
