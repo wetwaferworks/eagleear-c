@@ -11,6 +11,42 @@ Toolchain: MSVC 14.51.36231 (Visual Studio 18 Build Tools), static CRT. Referenc
 (`-O3 -march=native -mavx2 -mfma -std=c11 -static`). Elfie's NTSE build was
 cross-checked as well.
 
+## Third run, 2026-11-27 night: code-review fixes
+Build: MSVC 14.51.36231, Release, `/MT /Brepro /fp:precise /arch:AVX2`, 0 warnings. CPU only,
+2 E-cores of an i5-12450H at BelowNormal priority on a heavily loaded machine, so timings
+below are not a speed measure.
+
+| Check | Result |
+|---|---|
+| Unit tests, no model | 62 pass, 0 fail (all 51 NTSE reference lines present, same order) |
+| Unit tests, with model | 68 pass, 0 fail (all 56 NTSE reference lines present, same order) |
+| New tests | 4 malformed safetensors headers via `pk_st_open` and `pk_model_load`, OOM unwind, thread default, model reload |
+| NTSE reference units (NTSE build, same machine) | 51/0 and 56/0 |
+| Desktop app tests | 42 pass, 0 fail |
+| Console harness | 5 pass, 0 fail |
+| compare-ntse, 8 WAVs x 1 and 4 threads | 16/16 byte-identical, all exits 0 |
+| Encoder dump, 1 vs 4 threads | identical |
+| ABI test | exit 0, same texts, 0 events on silence |
+| `--stdio` smoke | PASS (PING, FILE equals reference, SIMFILE partials and finals, QUIT) |
+| Final CLI rebuild, both samples | byte-identical to reference (`BB81C7FC...18DD9A`, `A4AF25E3...7CAFAA`) |
+
+Imports are unchanged and Windows-only, with no CRT DLLs: the desktop app uses KERNEL32,
+ole32, USER32, GDI32, SHELL32, gdiplus, dwmapi and UxTheme; the CLI and DLL use KERNEL32
+and ole32; the tests use KERNEL32 (plus USER32 for the desktop tests and harness).
+
+| File | Bytes | SHA-256 |
+|---|---|---|
+| `EagleEar-C.exe` | 642,560 | `033D8752EC60B3D91B0A570D92CCE6B33745AF7B68CCE5AEB648823A4FB6148C` |
+| `eagle_ear_c.exe` | 379,392 | `E3614A54E62E32E2365CC0D8919DD2BBF44D676B538593661F14363873971AC5` |
+| `eagle_ear.dll` | 262,144 | `32C16FEB71BDC00B15068086E151BC0E4A913330B93436235578D82EBBAC389D` |
+| `eagle_ear_tests.exe` | 256,512 | `9C6F0142B6E9EF0BDA4BF6CD2C60EE959440EBD2EA1DDB05815E12CCFF66CE23` |
+| `eagle_ear_abi_test.exe` | 144,384 | `189D85D136A65257D40C9BDD82B3DF1E788983464C9A97D2C8C0FCB83D539CB1` |
+| `eagle_ear_gui_tests.exe` | 147,456 | `49BE9B6A1768C688D312E87A029403D8E02DF13214CBF6218DA5AD4963F792A9` |
+| `eagle_ear_console_harness.exe` | 171,520 | `E2B1772C30799321C8BF615CF9750F6E559F35D37A8EA25DF8BF367670C8B563` |
+| `ee_numdump.exe` | 246,272 | `1E08521BCB8143B4E4AD8A93C75660DD29D816F93CEC98400CFD3BE8A36F56C8` |
+
+Not yet tested: the desktop app by hand, and `--mic` with a real microphone.
+
 ## Second run, 2026-11-27 evening: desktop app and `--mic` fix
 
 Same machine, toolchain and conditions as below (BelowNormal, affinity 0xF00, CPU only,
