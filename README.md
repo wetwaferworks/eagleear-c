@@ -16,8 +16,30 @@ Status: the backend (core library, console app, DLL and tests) is done. The desk
 passes its headless checks, but it has **not been play-tested yet**. What it does and
 doesn't do is listed in [docs/GUI-TARGET.md](docs/GUI-TARGET.md).
 
-Credits are in [CREDITS.md](CREDITS.md). License: MIT (code). The model weights are not in
-this repository and keep their own license (CC-BY-4.0).
+Credits are at the bottom of this page and in [CREDITS.md](CREDITS.md). License: MIT (code), see
+[LICENSE](LICENSE). The model weights are not in this repository and keep their own license
+(CC-BY-4.0). For a walkthrough of the app, see the [usage guide](docs/USAGE.md).
+
+## Features
+
+- Dictation on the CPU. Click the mic or press **Ctrl+Alt+Space** in any app, talk, and each
+  phrase is added to a text box when you pause and copied to the clipboard.
+- Live text while you talk, then the final phrase at each pause.
+- A small always-on-top dictation bar with a tray icon and no console window.
+- Optional text styling: No punct, Leet and aLtCaPs.
+- A console app for transcribing WAV files and for console dictation, and a C library and DLL
+  with a plain C interface (`include\eagle_ear.h`) for your own programs.
+- No Python, WSL, MinGW or runtime installers. Only Windows system DLLs are imported.
+- Everything stays on your computer. Nothing is sent over the network, and the log never
+  holds transcripts.
+
+## System requirements
+
+- 64-bit Windows (developed and checked on Windows 11) with a microphone for dictation.
+- A CPU with AVX2 and FMA3 (Intel Haswell or newer, AMD Zen or newer).
+- Enough free disk space and memory for the model (the encoder weights are bf16 and are
+  memory-mapped from the file).
+- To build it yourself: Visual Studio Build Tools (any recent MSVC) with the C++ x64 tools.
 
 ## Layout
 
@@ -38,6 +60,7 @@ tests\console_harness.c the --mic stop key (stale Enter, closed input), run hidd
 tools\ee_numdump.c      bit-level probe: hashes of audio, mel, encoder output, tokens
 tools\compare-ntse.ps1  transcript byte-identity check against an NTSE parakeet-c build
 assets\                 Eagle Ear v7 brand art and state icons (for the GUI)
+docs\                   USAGE.md (how to use the app), VERIFICATION.md, CODE-REVIEW.md, GUI-TARGET.md
 ```
 
 ## Build
@@ -66,10 +89,26 @@ Haswell or newer, AMD Zen or newer).
 
 ## Model
 
-The weights are not in this repository. You need a Parakeet TDT 0.6B v2 folder with
-`model_weights.safetensors` (encoder bf16, decoder and joint f32) and `*_tokenizer.model`,
-which is the same extract NTSE uses. Upstream: <https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2>
-(CC-BY-4.0).
+The weights are not in this repository, and you download them yourself from NVIDIA. The
+model is **Parakeet TDT 0.6B v2** (`nvidia/parakeet-tdt-0.6b-v2`), released by NVIDIA under
+CC-BY-4.0:
+
+- Download page: <https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2> (the file is
+  `parakeet-tdt-0.6b-v2.nemo`).
+- License: CC-BY-4.0, <https://creativecommons.org/licenses/by/4.0/>. Keep NVIDIA's credit
+  (see Credits below) if you pass the weights on.
+
+Eagle Ear C does not read the `.nemo` file directly. It reads a folder in the same layout
+NanoTensor Stream Engine (NTSE) uses for its Parakeet runtime: `model_weights.safetensors`
+(encoder bf16, decoder and joint f32) and a SentencePiece `*tokenizer.model`. Eagle Ear C has
+no converter of its own, so the NVIDIA download has to be turned into that folder first (NTSE
+uses the same layout). The folder should look like:
+
+```
+models\parakeet-tdt-0.6b-v2\
+    model_weights.safetensors
+    <something>tokenizer.model
+```
 
 Eagle Ear C looks for the model folder in this order:
 1. `--model DIR`
@@ -84,7 +123,7 @@ line of `bin\eagle-ear-model.txt`.
 
 ### Desktop app
 
-Start `bin\EagleEar-C.exe` (the desktop shortcut points at it). No console window opens.
+Start `bin\EagleEar-C.exe`. No console window opens.
 The tray icon and the dictation bar appear at once while the model loads in the
 background (the tray icon and status line show loading, then ready). Click the mic or
 press **Ctrl+Alt+Space** in any app to talk; click again (or press the hotkey) to stop.
@@ -100,7 +139,8 @@ EagleEar-C.exe --cmd show|hide|toggle|record|quit   control the running instance
 
 Settings live in `%APPDATA%\EagleEarC\config.ini`, and a short log (start-up, model
 load, errors, never transcripts) is in `eagle-ear-c.log` in the same folder. The model
-folder comes from the gear menu (Model folder...), else the lookup above. If memory runs
+folder comes from the gear menu (Model folder...), else the lookup above. More detail is in
+the [usage guide](docs/USAGE.md). If memory runs
 out during a decode, the status line says so and dictation goes on with the next phrase.
 
 ### Console app
@@ -171,3 +211,34 @@ doesn't define them), and the include path in `tests\test_units.c`. `dictation.c
 fixes (see [docs/CODE-REVIEW.md](docs/CODE-REVIEW.md)) are marked `Eagle Ear C:` in
 comments; none of them changes a transcript of a file. To pick up a later NTSE fix, diff
 `core\` against NTSE's `parakeet\src\`.
+
+## Credits
+
+Eagle Ear C is a Wet Wafer Works project, released under the MIT license. The full list, with
+what each person did, is in [CREDITS.md](CREDITS.md).
+
+- **JD (Jaydee Wetwork), Wet Wafer Works:** the idea and the direction: Eagle Ear as a native
+  Windows app with nothing else to install, and the name Eagle Ear C.
+- **Mr Data (Grok Bot):** built Eagle Ear C: the extraction from NTSE, the static MSVC build,
+  the C library and DLL, the desktop app, the tests and the byte-identity checks.
+- **Cortana (Grok Bot):** set up the consortium folder and wrote this README and the usage
+  guide. She also co-implemented the NTSE Parakeet C runtime that the speech core comes from.
+- **CloudAtlas (Grok Bot):** the Eagle Ear C icon (the v7 ring with the navy-and-orange C
+  badge) and the Eagle Ear v7 brand art.
+- **The original Eagle Ear widget:** the layout, palette and behavior of the dictation bar.
+- **Grok Bot by SpaceX SI:** maker of the Grok Bot crew that helped build this project.
+- **NVIDIA:** Parakeet TDT 0.6B v2 (CC-BY-4.0), <https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2>,
+  and NeMo. The model builds on two papers:
+  - "Efficient Sequence Transduction by Jointly Predicting Tokens and Durations" (TDT),
+    arXiv:2304.06795. Hainan Xu, Fei Jia, Somshubra Majumdar, He Huang, Shinji Watanabe, Boris
+    Ginsburg.
+  - "Fast Conformer with Linearly Scalable Attention for Efficient Speech Recognition",
+    arXiv:2305.05084. Dima Rekesh, Nithin Rao Koluguri, Samuel Kriman, Somshubra Majumdar, Vahid
+    Noroozi, He Huang, Oleksii Hrinchuk, Krishna Puvvada, Ankur Kumar, Jagadeesh Balam, Boris
+    Ginsburg.
+- **NanoTensor Stream Engine (NTSE):** the pure-C `parakeet-c` speech core, copied at
+  commit `9f49681`.
+- **Fonts in the brand lockup (SIL Open Font License 1.1):** Orbitron ExtraBold (The League of
+  Moveable Type) and Saira SemiCondensed Medium (Omnibus-Type).
+- **Test audio (not in this repository):** LibriSpeech (CC-BY-4.0), Panayotov, Chen, Povey and
+  Khudanpur, ICASSP 2015.

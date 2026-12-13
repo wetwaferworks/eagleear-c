@@ -11,7 +11,7 @@ and commit messages) or from the Eagle Ear brand notes.
   as a native Windows application with no Windows-runtime or Linux-layer dependencies, the
   extraction of Parakeet C from NTSE into its own application, and the name Eagle Ear C.
   The desktop app's shape: no console window, a tray icon and the dictation bar.
-- **Training & Evaluation agent:** extraction from NTSE, the standalone MSVC static-CRT
+- **Mr Data (Grok Bot), Training & Evaluation:** extraction from NTSE, the standalone MSVC static-CRT
   build, the core-library/CLI split and public C ABI (`include/eagle_ear.h`,
   `core/eagle_ear.c`, `core/dictation.c`), the DLL, the tests and test tooling ported to
   native (`tests/abi_smoke.c`, `tests/stdio_smoke.ps1`, `tools/ee_numdump.c`,
@@ -26,7 +26,7 @@ and commit messages) or from the Eagle Ear brand notes.
 
 - **JD:** idea and shape, and the standing rulings it was built under: the pure-C-runtime
   law (Python only for front ends), the zero-mutex rule and the dictation button.
-- **Cortana:** co-implementation, built with Grok Bot by SpaceX, with the other
+- **Cortana:** co-implementation, built with Grok Bot by SpaceX SI, with the other
   assistants. That covers the native pure-C Parakeet dictation runtime
   (introduced in NTSE `4cdf7f1`, 2026-11-26) and the hardening against hostile models,
   tokenizers and WAV files (`9f49681`, 2026-11-27, direction by JD).
@@ -34,6 +34,11 @@ and commit messages) or from the Eagle Ear brand notes.
   Elfie's 2026-11-27 review listed the WAV and tokenizer issues that `9f49681` closed.
 - **Miss Archie:** Round 6 review fixes, including the `pk_st_open` safetensors bounds checks
   (`44cf2fc`).
+
+- **Cortana (Grok Bot), Intel & Clarity:** set up the Wet Wafer Works consortium folder for Eagle
+  Ear C and wrote the README and the usage guide (`docs/USAGE.md`).
+- **Grok Bot by SpaceX SI:** the maker of the Grok Bot crew (Mr Data, Cortana and CloudAtlas)
+  that helped build this project.
 
 ## Eagle Ear brand art
 
@@ -68,3 +73,4 @@ repository. Eagle Ear C reads a local copy that the user provides.
 The verification used LibriSpeech utterance 2086-149220-0033 (CC-BY-4.0; Panayotov, Chen,
 Povey and Khudanpur, "LibriSpeech: an ASR corpus based on public domain audio books",
 ICASSP 2015) and an espeak-generated sentence. Both come from the local model folder.
+
